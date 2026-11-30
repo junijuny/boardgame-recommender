@@ -80,6 +80,7 @@ class IntentParsingTest(unittest.TestCase):
         i = gemini._intent_from_dict({
             "age_max": 8, "categories": ["Family", "Party"], "low_text": True,
             "keywords": ["Star Wars"], "terms": ["zombies", "trains"], "exact_players": True,
+            "avoid": ["direct conflict", "high luck"],
         })
         self.assertEqual(i.age_max, 8.0)
         self.assertEqual(i.categories, ("Family", "Party"))
@@ -87,11 +88,18 @@ class IntentParsingTest(unittest.TestCase):
         self.assertEqual(i.keywords, ("Star Wars",))
         self.assertEqual(i.terms, ("zombies", "trains"))
         self.assertIs(i.exact_players, True)
+        self.assertEqual(i.avoid, ("direct conflict", "high luck"))
         d = gemini._intent_from_dict({})
         self.assertEqual(
-            (d.age_max, d.categories, d.low_text, d.keywords, d.terms, d.exact_players),
-            (None, (), False, (), (), False),
+            (d.age_max, d.categories, d.low_text, d.keywords, d.terms, d.exact_players, d.avoid),
+            (None, (), False, (), (), False, ()),
         )
+
+    def test_prompts_cover_negation_and_context_rules(self):
+        self.assertIn("Do NOT write negated or excluded concepts in search_text", gemini.EXTRACT_PROMPT)
+        self.assertIn("- avoid:", gemini.EXTRACT_PROMPT)
+        self.assertIn("Strictly respect negations, exclusions, and contrasts", gemini.RERANK_PROMPT)
+        self.assertIn("text_dependency", gemini.RERANK_PROMPT)
 
     def test_bad_weight_raises_gemini_error(self):
         with self.assertRaises(gemini.GeminiError):

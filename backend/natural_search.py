@@ -40,6 +40,7 @@ SIMILARITY_WEIGHT = 0.65
 RATING_WEIGHT = 0.2
 SOFT_WEIGHT = 0.15
 MAX_WORDS = 3
+MAX_AVOID = 5
 MAX_WORD_CHARS = 40
 AGE_RANGE = (2.0, 18.0)
 _HANGUL = re.compile("[ㄱ-ㆎ가-힣]")
@@ -48,7 +49,7 @@ CACHE_SIZE = 256
 PROFILE_VECTOR_WEIGHT = 0.5
 PROFILE_DOC_VERSION = 1
 # 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
-SHORTLIST_SIZE = 25
+SHORTLIST_SIZE = 35
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
 RERANK_WALL_SECONDS = 12
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
@@ -198,8 +199,8 @@ def _clean_tags(names, vocab: set[str], drop: set[str] = frozenset()) -> tuple[s
     return tuple(out)
 
 
-def _clean_words(words) -> tuple[str, ...]:
-    """영어 단어만 (한글 제외), 40자 이하, 대소문자 무시 중복 제거, 최대 3개"""
+def _clean_words(words, limit: int = MAX_WORDS) -> tuple[str, ...]:
+    """영어 단어·구문만 (한글 제외), 40자 이하, 대소문자 무시 중복 제거, 최대 limit개"""
     out: list[str] = []
     for word in words:
         word = str(word).strip()
@@ -207,7 +208,7 @@ def _clean_words(words) -> tuple[str, ...]:
             continue
         if word.lower() not in (w.lower() for w in out):
             out.append(word)
-    return tuple(out[:MAX_WORDS])
+    return tuple(out[:limit])
 
 
 MAX_WEB_QUERY_CHARS = 120
@@ -253,6 +254,7 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
         needs_web=bool(intent.needs_web),
         web_query=_clean_web_query(intent.web_query),
         exact_players=bool(intent.exact_players),
+        avoid=_clean_words(intent.avoid, limit=MAX_AVOID),
     )
 
 
@@ -270,10 +272,13 @@ def _get_intent(client, query: str) -> gemini.QueryIntent:
     return intent
 
 
-def _get_query_vector(client, search_text: str, dim: int, raw_query: str = "") -> np.ndarray:
+def _get_query_vector(
+    client, search_text: str, dim: int, raw_query: str = "", use_raw: bool = True
+) -> np.ndarray:
     raw_clean = raw_query.strip()
     use_dual = (
-        RAW_QUERY_VECTOR_WEIGHT > 0
+        use_raw
+        and RAW_QUERY_VECTOR_WEIGHT > 0
         and bool(raw_clean)
         and raw_clean.lower() != search_text.strip().lower()
         and hasattr(client, "embed_queries")
@@ -547,9 +552,13 @@ def natural_search(
         tag_ratio = weighted_hits / max(tag_weight_total, 1e-6)
 
     # 장르 묘사가 없는 순위 질의("가장 유명한 게임")는 임베딩을 계산하지 않는다 (Gemini 호출도 줄어듦)
+    # 부정·제외 조건이 있는 질의는 원문의 부정어가 밀집 벡터를 오염시키므로 긍정 search_text만 임베딩한다
     embedding = None
     if intent.search_text and not (sort_column and exact_applied and not include_total and not intent.terms):
-        query_vec = _get_query_vector(client, intent.search_text, index.vectors.shape[1], raw_query=query)
+        has_negation = bool(intent.exclude_mechanics or intent.exclude_themes or intent.avoid)
+        query_vec = _get_query_vector(
+            client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
+        )
         raw = index.vectors[cand_idx] @ query_vec
         if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
             pos = index.profile_pos[cand_idx]

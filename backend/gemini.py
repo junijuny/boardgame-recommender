@@ -26,7 +26,7 @@ EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
 TIMEOUT_SECONDS = 20
-EXTRACT_MAX_TOKENS = 512
+EXTRACT_MAX_TOKENS = 640
 EXPLAIN_MAX_TOKENS = 1024
 PROFILE_MODEL = "gemini-3.5-flash-lite"
 PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
@@ -66,6 +66,7 @@ class QueryIntent:
     needs_web: bool = False
     web_query: str = ""
     exact_players: bool = False
+    avoid: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -141,9 +142,16 @@ class GeminiClient(Protocol):
 EXTRACT_PROMPT = """\
 You convert a board-game search request (any language, often Korean) into structured filters.
 Rules:
-- search_text: 2-3 English sentences describing the gameplay that would satisfy the request:
-  genre, core mechanisms, how players interact, and the mood. Describe the kind of game, not a title.
-  Do not use proper nouns or game titles (e.g. turn "like Mafia" into hidden roles and bluffing).
+- search_text: 2-3 English sentences describing ONLY the positive gameplay and mood that would satisfy
+  the request: genre, core mechanisms, how players interact, and the mood. Describe the kind of game,
+  not a title. Do not use proper nouns or game titles (e.g. turn "like Mafia" into hidden roles and
+  bluffing). Do NOT write negated or excluded concepts in search_text (e.g. never write "no dice",
+  "not fantasy", or "without conflict"); instead describe the desired positive experience (e.g. turn
+  "no conflict" into peaceful, low-interaction multiplayer solitaire or cozy puzzle).
+  Capture implicit situational context in Korean or English expressions (e.g. "머리 안 쓰는" -> very
+  simple rules, breezy luck/reaction/party feel; "술자리에서" -> loud, funny, quick-to-explain social
+  or bluffing party game; "할머니, 할아버지와" -> calm, accessible classic family game with easy rules;
+  "우정 파괴" -> cutthroat betrayal and direct player conflict).
   Do not add requirements the request does not imply. Translate Korean meaning into English.
   If the request has no genre or gameplay aspect at all (only "famous", "best rated", "newest" etc.),
   set search_text to an empty string.
@@ -175,6 +183,9 @@ Rules:
   and "heavy/complex" to a high range such as 3.5-5.0. Leave weight_min/weight_max null if not implied.
 - include_*/exclude_*: only tags clearly implied by the request. "No dice" means exclude Dice Rolling.
   Use only names from the allowed lists.
+- avoid: up to 5 short English phrases for elements, moods, themes, or traits the request explicitly
+  wants to avoid (e.g. "direct conflict", "high luck", "player elimination", "heavy reading",
+  "fantasy theme"); empty list if none.
 Allowed mechanics: {mechanics}
 Allowed themes: {themes}
 Allowed categories: {categories}
@@ -221,12 +232,19 @@ Rules:
   (b) the request asks for a specific subject or domain (e.g. a specific modern technology, sport, or
       profession) that fewer than 3 candidates actually feature, even if a sub-word or metaphor overlaps
       (e.g. physical ore mining is NOT cryptocurrency mining).
-- Judge only from the facts given for each game; do not rely on outside knowledge of the games.
+- Judge only from the facts given for each game (including profile, mechanics, themes, categories,
+  franchise, designers, designer_countries, text_dependency when present); do not rely on outside
+  knowledge of the games.
+- Strictly respect negations, exclusions, and contrasts in the request (e.g. "no luck", "no conflict",
+  "without dice", "X 말고", "X 없는"): omit or strongly demote games whose mechanics, themes, or
+  profile feature what the user wants to avoid.
+- Pay close attention to implicit situational and cultural context (who is playing, occasion, mood,
+  and desired tension/simplicity).
 - When Selected filters are given, prefer games whose good_players includes the selected player count
   and whose playtime fits comfortably.
 - When multiple games fit equally well, prefer well-known, well-reviewed representative games.
 - web_mentioned, when present, only means the game was mentioned on the web for this request; it is a
-  weak hint, not proof of fit.
+  weak hint, not proof of fit, and takes priority over profile designer metadata when both appear.
 Request: {query}
 Selected filters: {filters}
 Games: {games}
@@ -313,6 +331,7 @@ def _intent_from_dict(data: dict) -> QueryIntent:
             needs_web=bool(data.get("needs_web")),
             web_query="" if data.get("web_query") is None else str(data.get("web_query")),
             exact_players=bool(data.get("exact_players")),
+            avoid=_tags(data.get("avoid")),
         )
     except (TypeError, ValueError, AttributeError) as exc:
         raise GeminiError(f"Unexpected intent response: {exc}") from exc
@@ -385,6 +404,7 @@ class GoogleGeminiClient:
                 "needs_web": {"type": "BOOLEAN"},
                 "web_query": {"type": "STRING"},
                 "exact_players": {"type": "BOOLEAN"},
+                "avoid": _tag_array(),
             },
             "required": ["search_text"],
         }

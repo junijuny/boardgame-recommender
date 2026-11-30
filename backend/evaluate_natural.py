@@ -70,7 +70,10 @@ def _summarize(rows: list[dict]) -> dict:
     }
 
 
-def run(entries: list[dict], label: str, search=natural_search.natural_search, recall_n: int = 25) -> dict:
+def run(
+    entries: list[dict], label: str, search=natural_search.natural_search, recall_n: int | None = None
+) -> dict:
+    limit = natural_search.SHORTLIST_SIZE if recall_n is None else recall_n
     per_query = []
     for entry in entries:
         good, bad = set(entry["good"]), set(entry["bad"])
@@ -79,7 +82,7 @@ def run(entries: list[dict], label: str, search=natural_search.natural_search, r
         rows = found.games
         top = [int(r["BGGId"]) for r in rows][:K]
         # 재현율은 재정렬 전 후보 묶음(상위 recall_n)에서 계산한다
-        ids = [int(i) for i in found.shortlist_ids][:recall_n]
+        ids = [int(i) for i in found.shortlist_ids][:limit]
         scored = bool(good)
         per_query.append({
             "query": entry["query"],

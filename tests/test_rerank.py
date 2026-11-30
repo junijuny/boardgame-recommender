@@ -47,6 +47,32 @@ class RerankTest(unittest.TestCase):
         self.assertTrue(rerank.rerank_facts(0, frozenset({IDS[0]}))["web_mentioned"])
         self.assertFalse(rerank.rerank_facts(0, frozenset({-1}))["web_mentioned"])
 
+    def test_facts_include_profile_metadata_and_valid_text_dependency(self):
+        profiles.PROFILES[IDS[1]] = {
+            "profile": "A calm family game.",
+            "franchise": ["Star Wars", "Star Wars"],
+            "designers": ["Reiner Knizia"],
+            "designer_countries": ["Germany", "Germany"],
+        }
+        profiles.PROFILES[IDS[2]] = {"profile": "Plain game.", "franchise": [], "designers": []}
+        saved = (df.at[1, "LanguageEase"], df.at[2, "LanguageEase"])
+        try:
+            df.at[1, "LanguageEase"] = 1.2
+            df.at[2, "LanguageEase"] = 27.5  # 오염 값(>5)은 생략돼야 한다
+            f1, f2 = rerank.rerank_facts(1), rerank.rerank_facts(2)
+        finally:
+            df.at[1, "LanguageEase"], df.at[2, "LanguageEase"] = saved
+        self.assertEqual(f1["franchise"], ["Star Wars"])
+        self.assertEqual(f1["designers"], ["Reiner Knizia"])
+        self.assertEqual(f1["designer_countries"], ["Germany"])
+        self.assertEqual(f1["text_dependency"], "minimal")
+        for key in ("franchise", "designers", "designer_countries", "text_dependency"):
+            self.assertNotIn(key, f2)
+        self.assertEqual(rerank._text_dependency(2.4), "light")
+        self.assertEqual(rerank._text_dependency(4.5), "heavy")
+        self.assertIsNone(rerank._text_dependency(float("nan")))
+        self.assertIsNone(rerank._text_dependency(0.5))
+
     def test_filters_unknown_and_duplicate_ids(self):
         self.set_result(ids=[IDS[2], 999999999, IDS[2], IDS[0], IDS[5]])
         out = rerank.rerank("q", [0, 1, 2])

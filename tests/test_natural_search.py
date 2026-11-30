@@ -766,6 +766,27 @@ class RerankSearchTest(unittest.TestCase):
         self.assertEqual(len(batch_calls), 1)
         self.assertEqual(batch_calls[0][1], ("cooperative puzzle game", "협력 퍼즐 게임"))
 
+    def test_negated_query_skips_raw_query_embedding_blend(self):
+        for label, intent in (
+            ("avoid", QueryIntent("peaceful cozy puzzle", avoid=("direct conflict",))),
+            ("exclude_mech", QueryIntent("strategic eurogame", exclude_mechanics=("Dice Rolling",))),
+            ("exclude_theme", QueryIntent("realistic trading game", exclude_themes=("Fantasy",))),
+        ):
+            with self.subTest(label=label):
+                ns.clear_caches()
+                self.fake.calls.clear()
+                self.fake.intent = intent
+                search_full("갈등과 주사위 없는 판타지 말고 현실적인 게임", 4, 60)
+                self.assertEqual([c for c in self.fake.calls if c[0] == "embed_queries"], [])
+                single_calls = [c for c in self.fake.calls if c[0] == "embed_query"]
+                self.assertEqual(len(single_calls), 1)
+                self.assertEqual(single_calls[0][1], intent.search_text)
+
+    def test_sanitize_avoid_keeps_english_deduped_and_capped(self):
+        raw = ("direct conflict", "갈등", "DIRECT CONFLICT", "high luck", "a", "b", "c", "d")
+        s = sanitize_intent(QueryIntent("cozy game", avoid=raw), "q")
+        self.assertEqual(s.avoid, ("direct conflict", "high luck", "a", "b", "c"))
+
     def test_budget_exhausted_for_rerank_falls_back(self):
         self.fake.rerank_error = gemini.BudgetExceeded("limit")
         r = search_full("co-op", 4, 60)

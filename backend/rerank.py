@@ -1,5 +1,7 @@
 """후보 게임 재정렬: Gemini에 후보의 사실 정보를 주고 순서·해석·약한 매칭 여부를 받아 걸러낸다."""
 
+import math
+
 try:
     from backend import features, gemini, profiles, recommend_engine as eng
     from backend.explain import _HANGUL, _names, _range
@@ -14,6 +16,21 @@ RERANK_MAX_IDS = 20
 MAX_INTERPRETATION_CHARS = 200
 FALLBACK_PROFILE_CHARS = 150
 PREFIX = "Read as: "
+
+
+def _text_dependency(value) -> str | None:
+    """BGG LanguageEase(유효 구간 1~5)를 텍스트 의존도 라벨로 변환. 5 초과 오염 값과 NaN은 생략."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(val) or val < 1.0 or val > 5.0:
+        return None
+    if val <= 1.5:
+        return "minimal"
+    if val <= 3.0:
+        return "light"
+    return "heavy"
 
 
 def rerank_facts(idx: int, web_ids: frozenset[int] = frozenset()) -> dict:
@@ -42,6 +59,15 @@ def rerank_facts(idx: int, web_ids: frozenset[int] = frozenset()) -> dict:
         "rating": round(float(row["BayesAvgRating"]), 1),
         "profile": text,
     }
+    text_dep = _text_dependency(row["LanguageEase"]) if "LanguageEase" in row.index else None
+    if text_dep is not None:
+        facts["text_dependency"] = text_dep
+    if entry:
+        for key in ("franchise", "designers", "designer_countries"):
+            vals = [str(v).strip() for v in (entry.get(key) or ()) if str(v).strip()]
+            deduped = list(dict.fromkeys(vals))
+            if deduped:
+                facts[key] = deduped
     if web_ids:
         facts["web_mentioned"] = bgg_id in web_ids
     return facts
