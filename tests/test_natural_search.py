@@ -47,6 +47,26 @@ def make_index(top_idx: int, dim: int = 8) -> ns.GeminiIndex:
     return ns.GeminiIndex(vectors=vecs, present=np.ones(len(eng.df), dtype=bool))
 
 
+class CandidateRetrievalTest(unittest.TestCase):
+    def test_distinct_metadata_signals_can_change_the_series_representative(self):
+        rows = np.arange(4)
+        score = np.array([.80, .74, .75, .76])
+        tags = np.array([0, 1, 1, 0])
+        intent = QueryIntent("conversation", include_mechanics=("Negotiation",))
+        with mock.patch.object(series, "KEYS", np.array(["a", "a", "b", "c"])):
+            order = ns._relevance_candidates(rows, score, tags, intent, has_embedding=True)
+        np.testing.assert_array_equal(order, [2, 1, 3])
+
+    def test_equal_tag_coverage_uses_existing_candidate_selection(self):
+        expected = np.array([1, 0])
+        with mock.patch.object(ns, "group_series", return_value=expected) as original:
+            result = ns._relevance_candidates(
+                np.arange(2), np.array([.8, .9]), np.ones(2), QueryIntent("topic"), has_embedding=True,
+            )
+        self.assertIs(result, expected)
+        original.assert_called_once()
+
+
 class NaturalSearchTest(unittest.TestCase):
     def setUp(self):
         self._client = gemini._client

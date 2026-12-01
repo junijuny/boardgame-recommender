@@ -871,7 +871,7 @@ def _search(
     else:
         score = _relevance_score(cand_idx, players, intent, similarity, embedding is not None)
         # 같은 시리즈(확장·버전·외전)는 한 게임만 남기고 다양화한다
-        ordered = group_series(cand_idx, score, tag_hits, "NumUserRatings")
+        ordered = _relevance_candidates(cand_idx, score, tag_hits, intent, embedding is not None)
         pin = web_tag if (web_tag is not None and web_tag.any()) else meta_pin
         if local_evidence is not None:
             # Preserve the strongest locally supported leads while leaving room
@@ -1027,6 +1027,27 @@ def _compose_page(ranked_ids, cand_idx: np.ndarray, top_n: int) -> np.ndarray:
         if len(picked) == top_n:
             break
     return np.array(picked, dtype=int)
+
+
+def _relevance_candidates(
+    rows: np.ndarray, score: np.ndarray, tag_hits: np.ndarray, intent: gemini.QueryIntent, has_embedding: bool,
+) -> np.ndarray:
+    if (not has_embedding or not len(rows) or intent.keywords or intent.needs_web
+            or not np.any(tag_hits != tag_hits[0])):
+        return group_series(rows, score, tag_hits, "NumUserRatings")
+
+    # Required tags already hold for every eligible row. Count each tag once.
+    required_only = sum(len(set(required) - set(preferred)) for required, preferred in (
+        (intent.required_mechanics, intent.include_mechanics),
+        (intent.required_themes, intent.include_themes),
+        (intent.required_categories, intent.categories),
+    ))
+    coverage = (tag_hits + required_only) / (tag_hits.max() + required_only)
+    fused = .90 * score + .10 * coverage
+    order = np.lexsort((rows, -score, -fused))
+    # Choose representatives from the same fused ranking used to select candidates.
+    _, first = np.unique(series.KEYS[rows[order]], return_index=True)
+    return order[np.sort(first)]
 
 
 def group_series(
