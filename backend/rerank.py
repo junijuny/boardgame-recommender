@@ -14,7 +14,8 @@ except ImportError:
 
 RERANK_MAX_IDS = 20
 MAX_INTERPRETATION_CHARS = 200
-FALLBACK_PROFILE_CHARS = 150
+MAX_PROFILE_CHARS = 180
+DESCRIPTION_CHARS = 600
 PREFIX = "Read as: "
 
 
@@ -40,9 +41,15 @@ def rerank_facts(idx: int, web_ids: frozenset[int] = frozenset()) -> dict:
     age = float(row["ComAgeRec"])
     entry = profiles.PROFILES.get(bgg_id)
     text = entry.get("profile") if entry else None
-    if not isinstance(text, str) or not text.strip():
-        description = row["Description"]
-        text = (description if isinstance(description, str) else "")[:FALLBACK_PROFILE_CHARS]
+    description = row["Description"]
+    has_profile = isinstance(text, str) and bool(text.strip())
+    if not has_profile:
+        text = None
+    else:
+        text = " ".join(text.split())
+        if len(text) > MAX_PROFILE_CHARS:
+            prefix = text[:MAX_PROFILE_CHARS]
+            text = prefix.rsplit(" ", 1)[0] or prefix
     facts = {
         "bgg_id": bgg_id,
         "name": str(row["Name"]),
@@ -59,6 +66,8 @@ def rerank_facts(idx: int, web_ids: frozenset[int] = frozenset()) -> dict:
         "rating": round(float(row["BayesAvgRating"]), 1),
         "profile": text,
     }
+    if isinstance(description, str) and description.strip():
+        facts["description"] = " ".join(description.split())[:DESCRIPTION_CHARS]
     text_dep = _text_dependency(row["LanguageEase"]) if "LanguageEase" in row.index else None
     if text_dep is not None:
         facts["text_dependency"] = text_dep
@@ -89,13 +98,16 @@ def rerank(
     players: int | None = None,
     max_time: int | None = None,
     min_time: int | None = None,
+    intent: gemini.QueryIntent | None = None,
 ) -> gemini.RerankResult:
     client = gemini.get_client()
     if client is None:
         raise gemini.GeminiError("Gemini client is not configured")
     gemini.charge()
     games = [rerank_facts(i, web_ids) for i in cand_rows]
-    if players is not None or max_time is not None or min_time is not None:
+    if intent is not None:
+        raw = client.rerank(query, games, players=players, max_time=max_time, min_time=min_time, intent=intent)
+    elif players is not None or max_time is not None or min_time is not None:
         raw = client.rerank(query, games, players=players, max_time=max_time, min_time=min_time)
     else:
         raw = client.rerank(query, games)
@@ -105,4 +117,5 @@ def rerank(
         interpretation=_clean_interpretation(raw.interpretation),
         ranked_ids=tuple(ids[:RERANK_MAX_IDS]),
         weak_match=bool(raw.weak_match),
+        grounded_ids=tuple(i for i in raw.grounded_ids if i in allowed),
     )

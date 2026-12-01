@@ -6,6 +6,7 @@ import re
 import threading
 import zipfile
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,8 @@ MIN_RATING = 5.5
 # 리뷰가 적은 무명 게임은 설명글이 짧고 일반적이라("우주를 탐험하는 게임입니다") 짧은 질의와
 # 가장 가깝게 나와 대표 게임을 밀어낸다. 장르 화면과 같은 기준(리뷰 1,000개 이상)으로 후보를 제한
 MIN_REVIEWS = 1000
+MAX_REFRESH_BATCHES = 2
+MIN_REFRESH_APPROVALS = 4
 # "가장 유명한/평점 높은/최신" 질의는 설명글 유사도가 아니라 이 열의 값 순으로 고른다
 SORT_COLUMNS = {"popularity": "NumUserRatings", "rating": "BayesAvgRating", "newest": "YearPublished"}
 # 순위 질의에 장르 묘사도 있으면("가장 유명한 우주 게임") 임베딩 상위 이 개수 안에서만 정렬
@@ -49,7 +52,7 @@ CACHE_SIZE = 256
 PROFILE_VECTOR_WEIGHT = 0.5
 PROFILE_DOC_VERSION = 1
 # 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
-SHORTLIST_SIZE = 35
+SHORTLIST_SIZE = 25
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
 RERANK_WALL_SECONDS = 12
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
@@ -64,6 +67,61 @@ WEIGHT_MARGIN = 0.4
 AGE_MARGIN = 2.0
 # 이중 질의 임베딩에서 원문 query 반영 비율 (0 = search_text만 사용)
 RAW_QUERY_VECTOR_WEIGHT = 0.3
+# 복합 문장은 부분 일치로 전용 인원을 확정하지 않는다.
+_EXCLUSIVE_ONLY = re.compile(
+    r"(?:2\s*인\s*전용\s*(?:보드\s*)?게임"
+    r"|(?:2|two)[- ]player(?:-only| only) (?:board )?games?"
+    r"|(?:board )?games? for exactly two players)[.!?]?",
+    re.IGNORECASE,
+)
+
+# Explicitly ambiguous requests are left to structured intent extraction.
+_AMBIGUOUS_PLAY_TRAITS = re.compile(
+    r"말고|제외|빼고|없이|않|아니|싫|피하고|필요\s*없|상관\s*없|또는|거나|이든|든지|"
+    r"보다는|보단|대신|가능하면|되도록|가급적|선호|(?:이면|라면)\s*(?:좋|더)|\b(?:not|without|either|or|prefer|optional)\b",
+    re.IGNORECASE,
+)
+_TRAIT_CUES = {
+    "team": re.compile(r"협력|협동|팀워크|힘을?\s*(?:합|모)|서로\s*(?:돕|도우|도와)|공동", re.I),
+    "shared_survival": re.compile(
+        r"(?:다\s*같이|함께|모두)[^,.!?]{0,10}(?:살아\s*남|버티|생존)", re.I
+    ),
+    "survival": re.compile(r"살아\s*남|(?:함께|모두)\s*버티|생존|\bstay alive\b|\bsurviv", re.I),
+    "hidden_identity": re.compile(
+        r"(?:정체|신분|소속|진영|역할)[^,.!?]{0,12}(?:숨기|감추|들키지|비밀)"
+        r"|(?:비밀|숨겨진)\s*(?:정체|역할|신분|진영)|\b(?:hidden|secret) (?:roles?|identit(?:y|ies))\b", re.I
+    ),
+    "bluffing": re.compile(r"거짓말|허풍|블러핑|허세|상대를?\s*속|서로[^,.!?]{0,12}속이|\bbluff", re.I),
+    "betrayal": re.compile(
+        r"배신|배반|변절|(?:동맹|같은\s*편)[^,.!?]{0,12}(?:깨|저버|등을\s*돌)|\bbetray", re.I
+    ),
+    "newcomers": re.compile(
+        r"초보|입문|처음\s*(?:접|배|하|해|인)|게임\s*경험이?\s*(?:적|거의|없)|익숙하지|보드게임이?\s*낯선|\b(?:beginners?|newcomers?)\b", re.I
+    ),
+    "light": re.compile(r"가볍|쉽게|쉬운|간단|부담\s*없|금방\s*배|\b(?:easy|lightweight)\b", re.I),
+}
+_SURVIVAL_DESCRIPTION = (
+    r"\b(?:surviv(?:e[ds]?|ing|al)|stay(?:ing)? alive|keep (?:everyone|the team) alive|"
+    r"avoid (?:starvation|freezing|death)|make it out alive)\b"
+)
+_HIDDEN_IDENTITY_DESCRIPTION = (
+    r"\b(?:hidden|secret|concealed|unknown) (?:roles?|identit(?:y|ies)|allegiances?|factions?)\b"
+    r"|\b(?:roles?|identit(?:y|ies)|allegiances?|factions?) (?:are|remain|is|must be kept) (?:a )?(?:hidden|secret|concealed)\b"
+)
+_BLUFF_DESCRIPTION = r"\b(?:bluff(?:s|ed|ing)?|deceiv(?:e|es|ing)|lying to|tell(?:s|ing)? (?:lies|a lie)|mislead(?:s|ing)?)\b"
+_BETRAYAL_DESCRIPTION = (
+    r"\b(?:betray\w*|turn(?:s|ing)? against (?:your|their) (?:team|allies)|"
+    r"switch(?:es|ing)? (?:sides|allegiances))\b"
+)
+# An explicit light beginner session uses a conservative dataset proxy.
+BEGINNER_WEIGHT_MAX = 2.0
+
+_LOCAL_KOREAN = re.compile(
+    r"(?:(?P<rank>가장\s+유명한|인기\s*있는|평점\s*높은|최신)\s+)?"
+    r"(?:(?P<coop>협력(?:형)?)\s*)?(?:보드\s*)?게임"
+    r"(?:을?\s*추천(?:\s*해\s*줘(?:요)?|\s*해\s*주세요)?)?[.!?]?"
+)
+_LOCAL_SORTS = {"가장유명한": "popularity", "인기있는": "popularity", "평점높은": "rating", "최신": "newest"}
 RANKING_COPY = {
     "popularity": "Ranked by number of BGG reviews.",
     "rating": "Ranked by BGG rating.",
@@ -148,7 +206,7 @@ def set_index(index: GeminiIndex | None) -> None:
 
 
 def natural_search_available() -> bool:
-    return gemini.get_client() is not None and _index is not None
+    return _index is not None
 
 
 class _LRU:
@@ -179,6 +237,7 @@ class _LRU:
 _intent_cache = _LRU()
 _vector_cache = _LRU()
 _rerank_cache = _LRU()
+_refresh_locks = [threading.Lock() for _ in range(64)]
 
 
 def clear_caches() -> None:
@@ -219,11 +278,76 @@ def _clean_web_query(text) -> str:
     return "" if len(text) > MAX_WEB_QUERY_CHARS or _HANGUL.search(text) else text
 
 
+def _play_traits(query: str) -> tuple[str, ...]:
+    if _AMBIGUOUS_PLAY_TRAITS.search(re.sub(r"부담\s*없이", "", query)):
+        return ()
+    cues = {name for name, pattern in _TRAIT_CUES.items() if pattern.search(query)}
+    if "shared_survival" in cues:
+        cues.update(("team", "survival"))
+    return tuple(
+        trait for trait, required_cues in (
+            ("joint_survival", {"team", "survival"}),
+            ("hidden_identity", {"hidden_identity"}),
+            ("bluffing", {"bluffing"}),
+            ("betrayal", {"betrayal"}),
+            ("beginner_friendly", {"newcomers", "light"}),
+        )
+        if required_cues <= cues
+    )
+
+
+def _play_evidence(rows: np.ndarray, traits: tuple[str, ...]) -> np.ndarray:
+    games = eng.df.iloc[rows]
+    descriptions = games["Description"].fillna("")
+    matches = np.ones(len(rows), dtype=bool)
+
+    def tagged(name):
+        columns = _tag_columns(eng.mechanics, _clean_tags((name,), set(eng.mechanics.names)))
+        return eng.mechanics.binary[rows][:, columns].getnnz(axis=1) > 0
+
+    if "joint_survival" in traits:
+        matches &= tagged("Cooperative Game") & descriptions.str.contains(_SURVIVAL_DESCRIPTION, case=False).to_numpy()
+    if "hidden_identity" in traits:
+        matches &= tagged("Hidden Roles") | descriptions.str.contains(_HIDDEN_IDENTITY_DESCRIPTION, case=False).to_numpy()
+    if "bluffing" in traits:
+        matches &= tagged("Betting and Bluffing") | descriptions.str.contains(_BLUFF_DESCRIPTION, case=False).to_numpy()
+    if "betrayal" in traits:
+        matches &= tagged("Traitor Game") | descriptions.str.contains(_BETRAYAL_DESCRIPTION, case=False).to_numpy()
+    if "beginner_friendly" in traits:
+        weights = games["GameWeight"].to_numpy()
+        matches &= (weights > 0) & (weights <= BEGINNER_WEIGHT_MAX)
+    return matches
+
+
+def _clean_clauses(clauses: tuple[str, ...], limit: int = 8) -> tuple[str, ...]:
+    unique = {}
+    for clause in clauses:
+        cleaned = " ".join(clause.split())[:180]
+        if cleaned:
+            unique.setdefault(cleaned.casefold(), cleaned)
+    return tuple(unique.values())[:limit]
+
+
 def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryIntent:
     mech_vocab = {str(n) for n in eng.mechanics.names}
     theme_vocab = {str(n) for n in eng.themes.names}
     exclude_mechanics = _clean_tags(intent.exclude_mechanics, mech_vocab)
     exclude_themes = _clean_tags(intent.exclude_themes, theme_vocab)
+    category_vocab = set(gemini.CATEGORY_NAMES)
+    exclude_categories = _clean_tags(intent.exclude_categories, category_vocab)
+    required_mechanics = _clean_tags(intent.required_mechanics, mech_vocab)
+    if intent.requires_cooperation and "Cooperative Game" in mech_vocab:
+        required_mechanics = tuple(dict.fromkeys((*required_mechanics, "Cooperative Game")))
+    required_themes = _clean_tags(intent.required_themes, theme_vocab)
+    required_categories = _clean_tags(intent.required_categories, category_vocab)
+    unknown_tags = any(
+        {str(tag).strip().lower() for tag in names} - {name.lower() for name in vocab}
+        for names, vocab in (
+            (intent.required_mechanics + intent.exclude_mechanics, mech_vocab),
+            (intent.required_themes + intent.exclude_themes, theme_vocab),
+            (intent.required_categories + intent.exclude_categories, category_vocab),
+        )
+    )
 
     low, high = intent.weight_min, intent.weight_max
     low = None if low is None else min(max(float(low), 1.0), 5.0)
@@ -231,30 +355,74 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
     if low is not None and high is not None and low > high:
         low, high = high, low
 
+    traits = _clean_tags(intent.required_play_traits, set(gemini.PLAY_TRAITS))
     sort = intent.sort if intent.sort in gemini.SORT_OPTIONS else "relevance"
     search_text = (intent.search_text or "").strip()
+    missing_search_text = not search_text
     # 순위 질의("가장 유명한 게임")는 장르 묘사가 없을 수 있다 → 빈 문장이면 임베딩 없이 정렬만 한다
-    if not search_text and sort == "relevance":
+    required_gameplay = _clean_clauses(intent.required_gameplay)
+    avoid = _clean_words(intent.avoid, limit=MAX_AVOID)
+    excluded_gameplay = _clean_clauses((*_clean_clauses(intent.excluded_gameplay), *avoid), limit=8 + MAX_AVOID)
+    has_exclusions = bool(exclude_mechanics or exclude_themes or exclude_categories
+                          or excluded_gameplay or intent.excluded_player_counts)
+    if not search_text and sort == "relevance" and not has_exclusions:
         search_text = raw_query
 
     return gemini.QueryIntent(
         search_text=search_text,
-        include_mechanics=_clean_tags(intent.include_mechanics, mech_vocab, set(exclude_mechanics)),
+        include_mechanics=_clean_tags(intent.include_mechanics, mech_vocab, set(exclude_mechanics) | set(required_mechanics)),
         exclude_mechanics=exclude_mechanics,
-        include_themes=_clean_tags(intent.include_themes, theme_vocab, set(exclude_themes)),
+        include_themes=_clean_tags(intent.include_themes, theme_vocab, set(exclude_themes) | set(required_themes)),
         exclude_themes=exclude_themes,
         weight_min=low,
         weight_max=high,
         sort=sort,
         age_max=None if intent.age_max is None else min(max(float(intent.age_max), AGE_RANGE[0]), AGE_RANGE[1]),
-        categories=_clean_tags(intent.categories, set(gemini.CATEGORY_NAMES)),
+        categories=_clean_tags(intent.categories, category_vocab, set(exclude_categories) | set(required_categories)),
         low_text=bool(intent.low_text),
         keywords=_clean_words(intent.keywords),
         terms=_clean_words(intent.terms),
         needs_web=bool(intent.needs_web),
         web_query=_clean_web_query(intent.web_query),
         exact_players=bool(intent.exact_players),
-        avoid=_clean_words(intent.avoid, limit=MAX_AVOID),
+        avoid=avoid,
+        requires_cooperation=intent.requires_cooperation,
+        required_mechanics=required_mechanics,
+        required_themes=required_themes,
+        required_categories=required_categories,
+        exclude_categories=exclude_categories,
+        required_weight_min=intent.required_weight_min,
+        required_weight_max=intent.required_weight_max,
+        required_age_max=intent.required_age_max,
+        required_player_count=intent.required_player_count,
+        excluded_player_counts=intent.excluded_player_counts,
+        required_gameplay=required_gameplay,
+        preferred_gameplay=_clean_clauses(intent.preferred_gameplay),
+        excluded_gameplay=excluded_gameplay,
+        needs_semantic_validation=(
+            intent.needs_semantic_validation or unknown_tags or bool(required_gameplay or excluded_gameplay)
+            or (sort == "relevance" and missing_search_text)
+        ) or bool(
+            {tag.strip().lower() for tag in intent.required_play_traits} - set(traits)
+        ),
+        required_play_traits=tuple(dict.fromkeys((
+            *traits,
+            *_play_traits(raw_query),
+        ))),
+    )
+
+
+def _local_intent(query: str) -> gemini.QueryIntent | None:
+    if _EXCLUSIVE_ONLY.fullmatch(query):
+        return gemini.QueryIntent("", sort="popularity", required_player_count=2)
+    match = _LOCAL_KOREAN.fullmatch(query)
+    if match is None or not (match["rank"] or match["coop"]):
+        return None
+    rank = "".join((match["rank"] or "").split())
+    return gemini.QueryIntent(
+        "",
+        sort=_LOCAL_SORTS.get(rank, "popularity"),
+        required_mechanics=("Cooperative Game",) if match["coop"] else (),
     )
 
 
@@ -270,6 +438,13 @@ def _get_intent(client, query: str) -> gemini.QueryIntent:
     intent = sanitize_intent(raw, query)
     _intent_cache.put(key, intent)
     return intent
+
+
+def _retrieval_text(intent: gemini.QueryIntent) -> str:
+    text = intent.search_text
+    if intent.required_gameplay:
+        text = "\n".join(filter(None, (text, "Required gameplay: " + "; ".join(intent.required_gameplay))))
+    return text
 
 
 def _get_query_vector(
@@ -382,28 +557,31 @@ def _soft_score(cand_idx: np.ndarray, players: int, intent: gemini.QueryIntent) 
         if intent.weight_max is not None:
             dist = np.maximum(dist, w - intent.weight_max)
         fit = np.clip(1.0 - dist / max(WEIGHT_MARGIN, 1e-6), 0.0, 1.0)
-        signals.append(np.where(known, fit, 0.5))
+        signals.append(np.where(known, fit, 0.0))
     if intent.age_max is not None:
         age = df["ComAgeRec"].to_numpy(dtype=float)[cand_idx]
         known = age > 0
         over = np.maximum(0.0, age - intent.age_max)
         fit = np.clip(1.0 - over / max(AGE_MARGIN, 1e-6), 0.0, 1.0)
-        signals.append(np.where(known, fit, 0.5))
+        signals.append(np.where(known, fit, 0.0))
     if intent.exact_players:
         min_p = df["MinPlayers"].to_numpy()[cand_idx]
         max_p = df["MaxPlayers"].to_numpy()[cand_idx]
         dedicated = (min_p == players) & (max_p == players)
         best_p = df["BestPlayers"].to_numpy()[cand_idx] == players if "BestPlayers" in df.columns else np.zeros(len(cand_idx), dtype=bool)
         signals.append(np.where(dedicated, 1.0, np.where(best_p, 0.75, 0.0)))
+    if "beginner_friendly" in intent.required_play_traits:
+        duration = df["ComMaxPlaytime"].to_numpy(dtype=float)[cand_idx]
+        signals.append(np.clip((90 - duration) / 60, 0.0, 1.0))
     return np.mean(signals, axis=0)
 
 
 def _normalize_embedding(raw: np.ndarray) -> np.ndarray:
     """임베딩 유사도를 0~1로 환산. 단일 최댓값 이상치 왜곡과 소규모 풀 과절단을 막기 위해 백분위(25~99%)를 쓴다."""
     if len(raw) >= 4:
-        low, high = float(np.percentile(raw, 25)), float(np.percentile(raw, 99))
+        low, high = np.percentile(raw, [25, 99])
     else:
-        low, high = float(raw.min()), float(raw.max())
+        low, high = raw.min(), raw.max()
     return np.clip((raw - low) / max(high - low, 1e-6), 0.0, 1.0)
 
 
@@ -416,6 +594,10 @@ def _idf_weights(feats, cols: np.ndarray) -> np.ndarray:
     return idf[cols] / (mean_idf if mean_idf > 0 else 1.0)
 
 
+_in_flight: dict[tuple, concurrent.futures.Future[NaturalResult]] = {}
+_in_flight_lock = threading.Lock()
+
+
 def natural_search(
     query: str,
     players: int,
@@ -425,46 +607,113 @@ def natural_search(
     allow_web: bool = True,
     min_time: int = 0,
 ) -> NaturalResult:
+    """Share the active search for identical requests, including its Gemini calls."""
+    query = query.strip()
+    excluded = tuple(sorted(set(exclude_ids or ())))
+    key = (query, players, min_time, max_time, excluded, top_n, allow_web)
+    with _in_flight_lock:
+        pending = _in_flight.get(key)
+        if pending is None:
+            pending = _in_flight[key] = concurrent.futures.Future()
+            owner = True
+        else:
+            owner = False
+
+    if not owner:
+        return deepcopy(pending.result())
+    try:
+        result = _search(query, players, max_time, excluded, top_n, allow_web, min_time)
+        pending.set_result(deepcopy(result))
+        return result
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _in_flight_lock:
+            del _in_flight[key]
+
+
+def _search(
+    query: str, players: int, max_time: int | None, exclude_ids: tuple[int, ...],
+    top_n: int, allow_web: bool, min_time: int,
+) -> NaturalResult:
     """플레이 시간은 양 끝을 포함한 구간 [min_time, max_time] (분). min_time을 생략하면 max_time 이하 전체,
     max_time이 None이면 min_time 이상 전체"""
-    client = gemini.get_client()
     index = _index
-    if client is None or index is None:
+    if index is None:
         raise RuntimeError("Natural language search is not available")
-
-    intent = _get_intent(client, query)
-    sort_column = SORT_COLUMNS.get(intent.sort)
-    # 웹 근거 결과는 이 응답에만 쓰고 캐시·로그에 남기지 않는다 (Gemini API 추가 약관)
-    use_web = bool(intent.needs_web) and allow_web and web_search_enabled()
-    web_ids: frozenset[int] = frozenset()
-    web_info: dict | None = None
-    if use_web:
-        found = _web_lookup(intent.web_query or query)
-        if found is not None:
-            web_ids, web_info = found
+    local_intent = _local_intent(query)
+    client = gemini.get_client() if local_intent is None else None
+    if local_intent is None and client is None:
+        raise gemini.GeminiError("Gemini client is not configured")
+    if top_n <= 0:
+        return _empty_result()
 
     df = eng.df
     mask = eng._condition_mask(players, max_time, MIN_RATING, min_time).to_numpy() & index.present
     mask &= df["NumUserRatings"].to_numpy() >= MIN_REVIEWS
     if exclude_ids:
         mask &= eng.exclude_mask(exclude_ids).to_numpy()
+
+    if not mask.any():
+        return _empty_result()
+
+    intent = local_intent or _get_intent(client, query)
+    guided = bool(intent.required_gameplay or intent.preferred_gameplay or intent.excluded_gameplay)
+    sort_column = SORT_COLUMNS.get(intent.sort)
+    required_count = intent.required_player_count
+    if required_count is not None and required_count != players:
+        return _empty_result()
+    min_players = df["MinPlayers"].to_numpy()
+    max_players = df["MaxPlayers"].to_numpy()
+    dedicated = min_players == max_players
+    if required_count is not None or intent.exact_players:
+        mask &= dedicated & (min_players == players)
+    if intent.excluded_player_counts:
+        mask &= ~(dedicated & np.isin(min_players, intent.excluded_player_counts))
+    for feats, required, excluded in (
+        (eng.mechanics, intent.required_mechanics, intent.exclude_mechanics),
+        (eng.themes, intent.required_themes, intent.exclude_themes),
+    ):
+        if required:
+            counts = feats.binary[:, _tag_columns(feats, required)].getnnz(axis=1)
+            mask &= counts == len(required)
+        if excluded:
+            hits = feats.binary[:, _tag_columns(feats, excluded)].getnnz(axis=1)
+            mask &= (hits == 0) & (feats.binary.getnnz(axis=1) > 0)
+    if intent.required_categories:
+        cols = [f"Cat:{name}" for name in intent.required_categories]
+        mask &= (df[cols].to_numpy() > 0).all(axis=1)
+    if intent.exclude_categories:
+        cols = [f"Cat:{name}" for name in intent.exclude_categories]
+        mask &= ~(df[cols].to_numpy() > 0).any(axis=1)
+        mask &= (df[features.CATEGORY_COLUMNS].to_numpy() > 0).any(axis=1)
+
     weight = df["GameWeight"].to_numpy(dtype=float)
-    known = weight > 0
-    if intent.weight_min is not None:
-        mask &= ~known | (weight >= intent.weight_min - WEIGHT_MARGIN)
-    if intent.weight_max is not None:
-        mask &= ~known | (weight <= intent.weight_max + WEIGHT_MARGIN)
-    if intent.age_max is not None:
+    if intent.required_weight_min is not None:
+        mask &= (weight > 0) & (weight >= intent.required_weight_min)
+    if intent.required_weight_max is not None:
+        mask &= (weight > 0) & (weight <= intent.required_weight_max)
+    if intent.required_age_max is not None:
         age = df["ComAgeRec"].to_numpy(dtype=float)
-        mask &= ~(age > 0) | (age <= intent.age_max + AGE_MARGIN)
-    for feats, names in ((eng.mechanics, intent.exclude_mechanics), (eng.themes, intent.exclude_themes)):
-        if names:
-            hit = feats.binary[:, _tag_columns(feats, names)].sum(axis=1)
-            mask &= np.asarray(hit).ravel() == 0
+        mask &= (age > 0) & (age <= intent.required_age_max)
 
     cand_idx = np.flatnonzero(mask)
+    # When gameplay clauses require direct validation, tags and local patterns
+    # help surface candidates but do not stand in for that validation.
+    if intent.required_play_traits and not intent.required_gameplay:
+        cand_idx = cand_idx[_play_evidence(cand_idx, intent.required_play_traits)]
     if len(cand_idx) == 0:
         return _empty_result()
+
+    # 웹 근거 결과는 응답에만 쓰고 캐시·로그에 남기지 않는다.
+    use_web = intent.needs_web and allow_web and web_search_enabled()
+    web_ids: frozenset[int] = frozenset()
+    web_info: dict | None = None
+    if use_web:
+        found = _web_lookup(intent.web_query or query)
+        if found is not None:
+            web_ids, web_info = found
 
     # 키워드가 프로필 메타데이터(시리즈·제작자·국가)에 걸리는 후보가 충분하면(META_HARD_MIN 시리즈 이상 또는 순위 질의)
     # 필수 조건으로 쓰고, 적으면 소프트 가점 + 후보 상단 고정으로 넘겨 전체 후보가 붕괴하는 것을 막는다.
@@ -491,27 +740,18 @@ def natural_search(
         else:
             web_tag = in_web
 
-    # 순위 질의에서 2인 전용/솔로 등 전용 인원 조건이 명시되면 구조화 컬럼으로 먼저 걸러낸다
-    exact_applied = False
-    if sort_column and intent.exact_players:
-        dedicated = (df["MinPlayers"].to_numpy()[cand_idx] == players) & (
-            df["MaxPlayers"].to_numpy()[cand_idx] == players
-        )
-        if len(set(series.KEYS[cand_idx[dedicated]])) >= top_n:
-            cand_idx = cand_idx[dedicated]
-            exact_applied = True
-        elif "BestPlayers" in df.columns:
-            best_fit = dedicated | (df["BestPlayers"].to_numpy()[cand_idx] == players)
-            if len(set(series.KEYS[cand_idx[best_fit]])) >= top_n:
-                cand_idx = cand_idx[best_fit]
-                exact_applied = True
+    if sort_column and intent.keywords and not intent.search_text and web_info is None:
+        cand_idx = cand_idx[keyword_hits(cand_idx, intent.keywords).all(axis=1)]
+        if not len(cand_idx):
+            return _empty_result()
 
     tag_hits = np.zeros(len(cand_idx))
     weighted_hits = np.zeros(len(cand_idx))
     tag_weight_total = 0.0
-    include_total = (
+    preferred_tag_count = (
         len(intent.include_mechanics) + len(intent.include_themes) + len(intent.categories) + len(intent.keywords)
-    ) + (web_tag is not None and bool(web_tag.any()))
+    )
+    include_total = preferred_tag_count + (web_tag is not None and bool(web_tag.any()))
     matched: dict[str, np.ndarray] = {}
     tag_ratio = None
     if include_total:
@@ -542,22 +782,21 @@ def natural_search(
             tag_hits += web_tag
             weighted_hits += web_tag
             tag_weight_total += 1.0
-        if sort_column:
-            # "가장 유명한 협력 게임": 태그가 하나라도 있는 게임 안에서만 순위를 매긴다
-            keep = tag_hits > 0
-            if not keep.any():
-                return _empty_result()
-            cand_idx, tag_hits, weighted_hits = cand_idx[keep], tag_hits[keep], weighted_hits[keep]
-            matched = {k: v[keep] for k, v in matched.items()}
         tag_ratio = weighted_hits / max(tag_weight_total, 1e-6)
 
-    # 장르 묘사가 없는 순위 질의("가장 유명한 게임")는 임베딩을 계산하지 않는다 (Gemini 호출도 줄어듦)
-    # 부정·제외 조건이 있는 질의는 원문의 부정어가 밀집 벡터를 오염시키므로 긍정 search_text만 임베딩한다
     embedding = None
-    if intent.search_text and not (sort_column and exact_applied and not include_total and not intent.terms):
-        has_negation = bool(intent.exclude_mechanics or intent.exclude_themes or intent.avoid)
+    local_evidence = None
+    # 구조화된 순위 조건으로 충분하면 임베딩 호출을 생략한다.
+    needs_validation = intent.needs_semantic_validation or bool(intent.terms)
+    structured_sort = sort_column and not needs_validation and not guided and (
+        not intent.search_text or intent.exact_players
+    )
+    has_exclusions = bool(intent.exclude_mechanics or intent.exclude_themes or intent.exclude_categories
+                          or intent.excluded_gameplay or intent.excluded_player_counts)
+    retrieval_text = _retrieval_text(intent)
+    if retrieval_text and not structured_sort:
         query_vec = _get_query_vector(
-            client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
+            client, retrieval_text, index.vectors.shape[1], raw_query=query, use_raw=not has_exclusions,
         )
         raw = index.vectors[cand_idx] @ query_vec
         if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
@@ -567,6 +806,9 @@ def natural_search(
                 prof_cos = index.profile_vectors[pos[has]] @ query_vec
                 raw[has] = (1 - PROFILE_VECTOR_WEIGHT) * raw[has] + PROFILE_VECTOR_WEIGHT * prof_cos
         embedding = _normalize_embedding(raw)
+        if intent.required_gameplay and intent.required_play_traits:
+            local_evidence = _play_evidence(cand_idx, intent.required_play_traits)
+            embedding = 0.8 * embedding + 0.2 * local_evidence
 
     word = _word_score(cand_idx, intent.terms)
     parts = [(w, v) for w, v in (
@@ -579,12 +821,29 @@ def natural_search(
     interpretation: str | None = None
     weak_match = False
     if sort_column:
+        ranked_limit = SORT_POOL if exclude_ids and embedding is not None else SHORTLIST_SIZE
         ranked = _sorted_positions(
-            cand_idx, similarity, sort_column, max(top_n, SHORTLIST_SIZE), narrow=embedding is not None,
-            tag_hits=tag_hits,
+            cand_idx, similarity, sort_column, max(top_n, ranked_limit), narrow=embedding is not None,
+            tag_hits=tag_hits, preference=similarity + _soft_score(cand_idx, players, intent),
         )
+        shortlist_rows = cand_idx[ranked[:SHORTLIST_SIZE]]
+        if not structured_sort:
+            result, shortlist_rows = _get_rerank(
+                query, players, max_time, cand_idx[ranked], exclude_ids,
+                web_ids=web_ids, use_cache=not use_web, min_time=min_time,
+                require_grounding=intent.needs_semantic_validation,
+                intent=intent if guided else None, page_size=top_n,
+            )
+            if result is not None:
+                approved = np.isin(df["BGGId"].to_numpy()[cand_idx[ranked]], result.ranked_ids)
+                ranked = ranked[approved]
+                weak_match = result.weak_match
+            elif len(shortlist_rows):
+                raise gemini.GeminiError("Unable to validate ranked candidates")
+            else:
+                ranked = ranked[:0]
         picked = ranked[:top_n]
-        shortlist = ranked[:SHORTLIST_SIZE]
+        weak_match = weak_match or len(picked) < min(top_n, 3)
         interpretation = RANKING_COPY[intent.sort]
         # 정렬 질의의 Score는 순위 목록(ranked, 최대 max(top_n, SHORTLIST_SIZE)개) 전체에 걸쳐
         # 1.0에서 0에 가까워지도록 고르게 퍼진다 (1위가 가장 높음)
@@ -599,21 +858,30 @@ def natural_search(
         # 같은 시리즈(확장·버전·외전)는 한 게임만 남기고 다양화한다
         ordered = group_series(cand_idx, score, tag_hits, "NumUserRatings")
         pin = web_tag if (web_tag is not None and web_tag.any()) else meta_pin
+        if local_evidence is not None:
+            # Preserve the strongest locally supported leads while leaving room
+            # for gameplay that the catalog tags and text patterns missed.
+            documented = ordered[local_evidence[ordered]][:SHORTLIST_SIZE // 2]
+            ordered = np.concatenate([documented, ordered[~np.isin(ordered, documented)]])
         if pin is not None and pin.any():
-            # 웹 또는 소수 메타데이터가 확인한 대표 게임은 점수가 낮아도 재정렬 후보에 보이도록 맨 앞에 둔다
             front = pin[ordered]
             ordered = np.concatenate([ordered[front], ordered[~front]])
-        shortlist = ordered[:SHORTLIST_SIZE]
-        result = _get_rerank(
-            query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
+        result, shortlist_rows = _get_rerank(
+            query, players, max_time, cand_idx[ordered], exclude_ids,
             web_ids=web_ids, use_cache=not use_web, min_time=min_time,
+            require_grounding=intent.needs_semantic_validation,
+            intent=intent if guided else None, page_size=top_n,
         )
-        if result is None:  # 재정렬 실패 -> 기존 순서
-            picked = ordered[eng.diversify(cand_idx[ordered], score[ordered], top_n)]
-        else:
-            picked, padded = _compose_page(result.ranked_ids, ordered, cand_idx, top_n)
-            interpretation = result.interpretation or None
-            weak_match = bool(result.weak_match) or padded
+        if result is None:
+            if len(shortlist_rows):
+                raise gemini.GeminiError("Unable to validate ranked candidates")
+            return _empty_result()
+        picked = _compose_page(result.ranked_ids, cand_idx, top_n)
+        interpretation = result.interpretation or None
+        weak_match = result.weak_match or len(picked) < min(top_n, 3)
+
+    if not len(shortlist_rows) and not len(picked):
+        return _empty_result()
 
     if web_info is not None:
         # 웹 검색이 성공했는데 이번 페이지에 웹이 확인한 게임이 3개 미만이면 약한 일치로 알린다
@@ -626,15 +894,15 @@ def natural_search(
         record = df.loc[int(cand_idx[pos]), eng.DEFAULT_COLUMNS].to_dict()
         record["Similarity"] = float(similarity[pos])
         record["Score"] = float(score[pos])
-        record["MatchedMechanics"] = (
+        record["MatchedMechanics"] = list(intent.required_mechanics) + (
             [n for n, h in zip(intent.include_mechanics, matched["mech"][pos]) if h] if "mech" in matched else []
         )
-        record["MatchedThemes"] = (
+        record["MatchedThemes"] = list(intent.required_themes) + (
             [n for n, h in zip(intent.include_themes, matched["theme"][pos]) if h] if "theme" in matched else []
         )
         record["SortedBy"] = intent.sort
         results.append(record)
-    shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[cand_idx[shortlist]]]
+    shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[list(shortlist_rows)]]
     return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info)
 
 
@@ -653,37 +921,84 @@ def _web_lookup(query: str):
 
 
 def _get_rerank(
-    query: str, players: int, max_time: int | None, rows: np.ndarray, refresh: bool,
+    query: str, players: int, max_time: int | None, rows: np.ndarray, excluded: tuple[int, ...],
     web_ids: frozenset[int] = frozenset(), use_cache: bool = True, min_time: int = 0,
+    require_grounding: bool = False, intent: gemini.QueryIntent | None = None, page_size: int = 5,
 ):
-    """캐시된 재정렬 결과 또는 새 호출. 실패·시간 초과면 None (캐시하지 않는다).
-    첫 페이지(exclude_ids 없음)만 저장하고, 새로고침은 저장된 결과를 재사용한다.
-    웹 검색 질의는 캐시를 읽지도 쓰지도 않는다 (근거 결과 저장 금지).
-    캐시 키에 시간 구간 전체가 들어가야 다른 구간의 후보 순서를 재사용하지 않는다."""
+    """Reuse eligible approvals and review at most one new batch per refresh."""
     key = (query.strip().lower(), players, min_time, max_time)
-    if use_cache:
-        cached = _rerank_cache.get(key)
-        if cached is not None:
-            return cached
+    options = dict(web_ids=web_ids, use_cache=use_cache, require_grounding=require_grounding,
+                   intent=intent, page_size=page_size)
+    if excluded and use_cache:
+        with _refresh_locks[hash(key) % len(_refresh_locks)]:
+            return _rerank_page(key, query, rows, excluded, **options)
+    return _rerank_page(key, query, rows, excluded, **options)
+
+
+def _rerank_page(key, query, rows, excluded, web_ids, use_cache, require_grounding, intent, page_size):
+    _, players, min_time, max_time = key
+    refresh = bool(excluded)
+    request_key = (*key, excluded, page_size) if refresh else key
+    if use_cache and (cached := _rerank_cache.get(request_key)) is not None:
+        return cached
+
+    initial = _rerank_cache.get(key) if refresh and use_cache else None
+    history_key = (*key, "refresh history")
+    history = (_rerank_cache.get(history_key) or ()) if refresh and use_cache else ()
+    pages = ((initial,) if initial is not None else ()) + history
+    approved = tuple(dict.fromkeys(game_id for result, _ in pages for game_id in result.ranked_ids))
+    checked = tuple(dict.fromkeys(row for _, batch in pages for row in batch))
+    previous = pages[0][0] if pages else None
+    if refresh and checked:
+        rows_to_review = rows[~np.isin(rows, checked)]
+    else:
+        rows_to_review = rows
+    batch = tuple(int(row) for row in rows_to_review[:SHORTLIST_SIZE])
+    available_approvals = len(_compose_page(approved, rows, page_size)) if approved else 0
+    attempt_key = (*key, "refresh attempts")
+    attempts = (_rerank_cache.get(attempt_key) or 0) if refresh and use_cache else 0
+    if available_approvals >= min(page_size, MIN_REFRESH_APPROVALS) or not batch or attempts >= MAX_REFRESH_BATCHES:
+        if not available_approvals:
+            # A spent budget after failed calls does not prove the pool is exhausted.
+            return None, batch if attempts > len(history) else ()
+        result = gemini.RerankResult(previous.interpretation, approved, previous.weak_match)
+        checked_set = set(checked)
+        available = tuple(int(row) for row in rows if row in checked_set)
+        return result, available[:SHORTLIST_SIZE]
+
     kwargs: dict = {"players": players, "max_time": max_time, "min_time": min_time}
     if web_ids:
         kwargs["web_ids"] = web_ids
-    future = _rerank_pool.submit(rerank.rerank, query, [int(r) for r in rows], **kwargs)
+    if intent is not None:
+        kwargs["intent"] = intent
+    if refresh and use_cache:
+        _rerank_cache.put(attempt_key, attempts + 1)
+    future = _rerank_pool.submit(rerank.rerank, query, list(batch), **kwargs)
     try:
         result = future.result(timeout=RERANK_WALL_SECONDS)
-    except Exception:  # GeminiError·시간 초과 포함: 재정렬 실패는 기존 순서로 대체
+    except Exception:
         future.cancel()
-        return None
-    if use_cache and not refresh:
-        _rerank_cache.put(key, result)
-    return result
+        if available_approvals:
+            return gemini.RerankResult(previous.interpretation, approved, True), batch
+        return None, batch
+    if require_grounding:
+        grounded = set(result.grounded_ids)
+        ids = tuple(game_id for game_id in result.ranked_ids if game_id in grounded)
+        result = gemini.RerankResult(result.interpretation, ids, result.weak_match)
+    if refresh:
+        if use_cache:
+            _rerank_cache.put(history_key, (*history, (result, batch)))
+        interpretation = previous.interpretation if previous else result.interpretation
+        weak_match = result.weak_match and (previous is None or previous.weak_match)
+        result = gemini.RerankResult(interpretation, tuple(dict.fromkeys((*approved, *result.ranked_ids))), weak_match)
+    page = (result, batch)
+    if use_cache:
+        _rerank_cache.put(request_key, page)
+    return page
 
 
-def _compose_page(
-    ranked_ids, ordered: np.ndarray, cand_idx: np.ndarray, top_n: int
-) -> tuple[np.ndarray, bool]:
-    """재정렬 순서(후보에 아직 남은 id) 뒤에 기존 순서를 이어 붙여 top_n개, 시리즈당 1개.
-    반환: (cand_idx 안 위치 배열, 기존 순서로 채운 게임이 있는가)"""
+def _compose_page(ranked_ids, cand_idx: np.ndarray, top_n: int) -> np.ndarray:
+    """재정렬에서 승인한 후보를 순서대로 선택한다. 시리즈당 한 게임만 반환한다."""
     pos_of = {int(b): i for i, b in enumerate(eng.df["BGGId"].to_numpy()[cand_idx])}
     keys = series.KEYS[cand_idx]
     picked: list[int] = []
@@ -695,17 +1010,8 @@ def _compose_page(
         picked.append(pos)
         used.add(keys[pos])
         if len(picked) == top_n:
-            return np.array(picked, dtype=int), False
-    padded = False
-    for pos in ordered:
-        if keys[pos] in used:
-            continue
-        picked.append(int(pos))
-        used.add(keys[pos])
-        padded = True
-        if len(picked) == top_n:
             break
-    return np.array(picked, dtype=int), padded
+    return np.array(picked, dtype=int)
 
 
 def group_series(
@@ -729,7 +1035,7 @@ def group_series(
 
 def _sorted_positions(
     cand_idx: np.ndarray, similarity: np.ndarray, column: str, top_n: int, narrow: bool,
-    tag_hits: np.ndarray | None = None,
+    tag_hits: np.ndarray | None = None, preference: np.ndarray | None = None,
 ) -> np.ndarray:
     """정렬 질의: (장르 묘사가 있으면 유사도 상위 SORT_POOL개 안에서) column 값이 큰 순, 같으면 리뷰 수 순.
     반환값은 cand_idx 안에서의 위치 배열."""
@@ -739,7 +1045,8 @@ def _sorted_positions(
     df = eng.df
     values = df[column].to_numpy(dtype=float)[cand_idx[pos]]
     reviews = df["NumUserRatings"].to_numpy(dtype=float)[cand_idx[pos]]
-    order = np.lexsort((-reviews, -values))  # 마지막 키가 1순위
+    preferred = np.zeros(len(pos)) if preference is None else preference[pos]
+    order = np.lexsort((-reviews, -preferred, -values))  # 마지막 키가 1순위
     pos = pos[order]
     # 같은 시리즈는 한 게임만: 정렬 순위를 점수로 삼아 시리즈별 대표를 고른다
     hits = np.zeros(len(cand_idx)) if tag_hits is None else tag_hits

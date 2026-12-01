@@ -41,9 +41,10 @@ class RerankTest(unittest.TestCase):
                 self.assertIn(key, f)
             self.assertNotIn("web_mentioned", f)
         self.assertEqual(f1["profile"], "A calm family game.")
+        self.assertEqual(f1["description"], " ".join(df.iloc[1]["Description"].split())[:rerank.DESCRIPTION_CHARS])
         desc = df.iloc[0]["Description"]
-        self.assertEqual(f0["profile"], (desc if isinstance(desc, str) else "")[:150])
-        self.assertLessEqual(len(f0["profile"]), 150)
+        self.assertIsNone(f0["profile"])
+        self.assertEqual(f0.get("description", ""), " ".join(desc.split())[:rerank.DESCRIPTION_CHARS] if isinstance(desc, str) else "")
         self.assertTrue(rerank.rerank_facts(0, frozenset({IDS[0]}))["web_mentioned"])
         self.assertFalse(rerank.rerank_facts(0, frozenset({-1}))["web_mentioned"])
 
@@ -72,6 +73,13 @@ class RerankTest(unittest.TestCase):
         self.assertEqual(rerank._text_dependency(4.5), "heavy")
         self.assertIsNone(rerank._text_dependency(float("nan")))
         self.assertIsNone(rerank._text_dependency(0.5))
+    def test_long_profile_is_shortened_and_gameplay_facts_are_retained(self):
+        profiles.PROFILES[IDS[0]] = {"profile": "Players plan actions together. " + "Extra details. " * 80}
+        facts = rerank.rerank_facts(0)
+        self.assertLessEqual(len(facts["profile"]), rerank.MAX_PROFILE_CHARS)
+        self.assertTrue(facts["profile"].startswith("Players plan actions together."))
+        for field in ("mechanics", "themes", "categories", "good_players", "playtime"):
+            self.assertIn(field, facts)
 
     def test_filters_unknown_and_duplicate_ids(self):
         self.set_result(ids=[IDS[2], 999999999, IDS[2], IDS[0], IDS[5]])

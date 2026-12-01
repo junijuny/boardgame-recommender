@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import re
 import sys
 import tempfile
@@ -99,6 +100,248 @@ class NaturalSearchTest(unittest.TestCase):
                 games = natural_search("fun", 4, max_time, min_time=min_time)
                 self.assertIn(bgg_id, [g["BGGId"] for g in games])
 
+    def test_empty_hard_filter_skips_all_gemini_calls(self):
+        self.fake.intent = QueryIntent("award winner", needs_web=True)
+        self.assertEqual(natural_search("award winner", 4, 1), [])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_exact_only_query_runs_locally(self):
+        games = natural_search("2인 전용 보드게임", 2, 60)
+        self.assertTrue(games)
+        self.assertTrue(all((g["MinPlayers"], g["MaxPlayers"]) == (2, 2) for g in games))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_explicit_exclusive_count_conflicting_with_ui_returns_empty(self):
+        self.assertEqual(natural_search("2인 전용 보드게임", 4, 60), [])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_negative_exclusive_phrase_is_interpreted_by_gemini(self):
+        query = "2인 전용 게임 말고 여럿이 협력하는 게임"
+        self.assertTrue(natural_search(query, 4, 60))
+        self.assertEqual(self.fake.calls[0][0], "extract_intent")
+
+    def test_complex_player_count_phrases_defer_to_intent(self):
+        for query, players in [
+            ("2인 전용은 빼고 네 명이 함께 하는 게임", 4),
+            ("둘이 할 건데 꼭 2인 전용일 필요는 없어", 2),
+            ("두 명 전용이나 여럿이 할 수 있는 게임도 좋아", 2),
+            ("2인용 게임", 2),
+        ]:
+            with self.subTest(query=query):
+                self.fake.calls.clear()
+                self.fake.intent = QueryIntent("strategic moves")
+                self.assertTrue(natural_search(query, players, 60))
+                self.assertEqual(self.fake.calls[0][0], "extract_intent")
+
+    def test_implicit_play_traits_are_independent_and_ambiguity_is_deferred(self):
+        for phrase, traits in (
+            ("서로 도우며 끝까지 생존하기", ("joint_survival",)),
+            ("자기 소속을 감추면서 상대를 속이는 게임", ("hidden_identity", "bluffing")),
+            ("보드게임이 낯선 사람도 간단하게 할 수 있게", ("beginner_friendly",)),
+            ("거짓말은 빼고 정체를 숨기는 게임", ()),
+            ("블러핑이나 추리 중 어느 쪽이든 괜찮아", ()),
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(sanitize_intent(QueryIntent(phrase), phrase).required_play_traits, traits)
+
+    def test_implicit_trait_filters_apply_even_to_permissive_model_approval(self):
+        self.fake.intent = QueryIntent("generic suggestions")
+        query = "처음 해보는 사람도 가볍게 할 수 있는 게임"
+        shown = []
+        for _ in range(2):
+            page = natural_search(query, 4, 90, exclude_ids=shown)
+            self.assertTrue(page)
+            for game in page:
+                self.assertTrue(0 < game["GameWeight"] <= ns.BEGINNER_WEIGHT_MAX)
+                self.assertNotIn(game["BGGId"], shown)
+                shown.append(game["BGGId"])
+        self.assertEqual(sum(call[0] == "extract_intent" for call in self.fake.calls), 1)
+
+    def test_grounding_is_required_for_unverified_intent_and_refresh(self):
+        self.fake.intent = QueryIntent("specific gameplay concept", needs_semantic_validation=True)
+        query = "광학 장비를 조정해 굴절률을 계산하는 게임"
+        first = search_full(query, 4, 90)
+        self.assertEqual(first.games, [])
+        self.assertTrue(first.shortlist_ids)
+        ns.clear_caches()
+        accepted, unsupported = first.shortlist_ids[:2]
+        self.fake.rerank_result = gemini.RerankResult("", (accepted, unsupported), False, (accepted,))
+        result = search_full(query, 4, 90)
+        self.assertEqual([g["BGGId"] for g in result.games], [accepted])
+        self.assertEqual(search_full(query, 4, 90, exclude_ids=[accepted]).games, [])
+
+    def test_blank_extraction_requires_grounded_reranking(self):
+        self.fake.intent = QueryIntent("")
+        result = search_full("같은 동료인 척하다가 결정적인 순간에 손을 끊는 게임", 4, 90)
+        self.assertTrue(result.shortlist_ids)
+        self.assertFalse(result.games)
+
+    def test_grounded_search_keeps_the_review_floor(self):
+        eligible = eng._condition_mask(4, 60, ns.MIN_RATING)
+        reviews = eng.df["NumUserRatings"]
+        i = int(eng.df.index[eligible & reviews.between(200, ns.MIN_REVIEWS - 1)][0])
+        index = make_index(i)
+        index.present[:] = False
+        index.present[i] = True
+        ns.set_index(index)
+        query = "서로 떨어져 있어도 무전 신호로 행동을 맞추는 게임"
+        self.fake.intent = QueryIntent(query, required_gameplay=("coordinate actions by radio signals",))
+        self.assertEqual(natural_search(query, 4, 60), [])
+        self.assertEqual(self.fake.calls, [])
+
+    def test_structured_player_constraints_distinguish_support_from_dedication(self):
+        self.fake.intent = QueryIntent("strategic moves", required_player_count=4)
+        self.assertEqual(natural_search("정확히 네 사람만 가능한 게임", 2, 60), [])
+        self.assertEqual([call[0] for call in self.fake.calls], ["extract_intent"])
+        self.fake.intent = QueryIntent("strategic moves", excluded_player_counts=(2,))
+        games = natural_search("둘이 할 수 있지만 둘만 하도록 만든 게임은 제외", 2, 60)
+        self.assertTrue(games)
+        self.assertTrue(all(g["MinPlayers"] <= 2 < g["MaxPlayers"] for g in games))
+
+    def test_compound_required_and_excluded_tags_hold_on_refresh(self):
+        self.fake.intent = QueryIntent(
+            "deduce hidden information together",
+            required_mechanics=("cooperative game", "deduction"),
+            exclude_mechanics=("Dice Rolling",),
+            exclude_themes=("Zombies",),
+        )
+        pages = []
+        shown = []
+        for _ in range(2):
+            page = natural_search("협력해서 단서를 추리하되 주사위와 좀비는 빼줘", 4, 120, exclude_ids=shown)
+            pages.append(page)
+            for game in page:
+                game_id = game["BGGId"]
+                self.assertNotIn(game_id, shown)
+                self.assertTrue(has_tag(eng.mechanics, game_id, "Cooperative Game"))
+                self.assertTrue(has_tag(eng.mechanics, game_id, "Deduction"))
+                self.assertFalse(has_tag(eng.mechanics, game_id, "Dice Rolling"))
+                self.assertFalse(has_tag(eng.themes, game_id, "Zombies"))
+                shown.append(game_id)
+        self.assertTrue(all(pages))
+        self.assertEqual(sum(c[0] == "extract_intent" for c in self.fake.calls), 1)
+
+    def test_preferred_mechanic_orders_but_does_not_filter(self):
+        preferred, other = idx_of("Pandemic"), idx_of("King of Tokyo")
+        index = make_index(preferred)
+        index.present[:] = False
+        index.present[[preferred, other]] = True
+        index.vectors[other] = index.vectors[preferred]
+        ns.set_index(index)
+        self.fake.intent = QueryIntent("a fun game", include_mechanics=("Cooperative Game",))
+        games = natural_search("협력이면 더 좋겠어", 4, 60)
+        self.assertEqual([g["Name"] for g in games], ["Pandemic", "King of Tokyo"])
+
+    def test_required_weight_never_accepts_missing_weight(self):
+        mask = eng._condition_mask(4, 120, 5.5) & (eng.df["GameWeight"] == 0)
+        idx = int(eng.df.index[mask][0])
+        index = make_index(idx)
+        index.present[:] = False
+        index.present[idx] = True
+        ns.set_index(index)
+        self.fake.intent = QueryIntent("easy", required_weight_max=2.0)
+        with mock.patch.object(ns, "MIN_REVIEWS", 0):
+            self.assertEqual(natural_search("난이도 2 이하", 4, 120), [])
+        self.assertEqual([c[0] for c in self.fake.calls], ["extract_intent"])
+
+    def test_residual_mandatory_condition_prevents_tag_only_fallback(self):
+        self.fake.intent = QueryIntent(
+            "a cooperative game about preventing a specific outbreak",
+            required_mechanics=("Cooperative Game",),
+            needs_semantic_validation=True,
+        )
+        self.fake.rerank_error = gemini.GeminiError("mock outage")
+        with self.assertRaises(gemini.GeminiError):
+            natural_search("특정 지역의 감염원을 조사하고 검역하는 협력 게임", 4, 120)
+
+    def test_relevance_keeps_dedicated_game_even_when_fewer_than_requested(self):
+        dedicated = idx_of("Lost Cities")
+        multi_player = idx_of("Catan")
+        index = make_index(dedicated)
+        index.present[:] = False
+        index.present[[dedicated, multi_player]] = True
+        ns.set_index(index)
+        self.fake.intent = QueryIntent("duel with cards", exact_players=True)
+        games = natural_search("duel with cards", 2, 120)
+        self.assertEqual([g["Name"] for g in games], ["Lost Cities"])
+
+    def test_selected_filters_win_over_ordinary_query_numbers(self):
+        games = natural_search("협력 게임, 2명이 120분", 4, 60)
+        self.assertTrue(games)
+        for game in games:
+            self.assertLessEqual(game["MinPlayers"], 4)
+            self.assertGreaterEqual(game["MaxPlayers"], 4)
+            self.assertLessEqual(game["ComMaxPlaytime"], 60)
+
+    def test_plain_korean_cooperative_search_uses_only_local_tags(self):
+        self.fake.error = gemini.GeminiError("unexpected Gemini call")
+        games = natural_search("협력 보드게임 추천해 주세요.", 4, 60, min_time=30)
+        self.assertEqual(len(games), 5)
+        self.assertTrue(all(g["MatchedMechanics"] == ["Cooperative Game"] for g in games))
+        self.assertTrue(all(g["MinPlayers"] <= 4 <= g["MaxPlayers"] for g in games))
+        self.assertTrue(all(30 <= g["ComMaxPlaytime"] <= 60 for g in games))
+        self.assertEqual(self.fake.calls, [])
+
+    def test_qualified_korean_queries_keep_gemini_analysis(self):
+        queries = (
+            "팀원들이 함께 전략을 짜서 위기를 해결하는 협력 보드게임을 추천해 주세요.",
+            "협력 게임 말고 경쟁 게임",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                self.fake.calls.clear()
+                self.fake.intent = QueryIntent(query)
+                self.assertTrue(natural_search(query, 4, 60))
+                self.assertEqual(
+                    [call[0] for call in self.fake.calls], ["extract_intent", "embed_query", "rerank"]
+                )
+
+    def test_concurrent_identical_search_shares_gemini_work(self):
+        query = "서로 협의해서 위기를 넘기는 게임"
+        blocked = threading.Event()
+        follower_waiting = threading.Event()
+        release = threading.Event()
+        extract = self.fake.extract_intent
+
+        def slow_extract(*args):
+            blocked.set()
+            if not release.wait(3):
+                raise AssertionError("test did not release intent extraction")
+            return extract(*args)
+
+        self.fake.extract_intent = slow_extract
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            leader = workers.submit(search_full, query, 4, 60)
+            try:
+                self.assertTrue(blocked.wait(3))
+                with ns._in_flight_lock:
+                    pending, = ns._in_flight.values()
+                real_result = pending.result
+
+                def wait_for_leader():
+                    follower_waiting.set()
+                    return real_result(timeout=3)
+
+                with mock.patch.object(pending, "result", side_effect=wait_for_leader):
+                    follower = workers.submit(search_full, query, 4, 60)
+                    self.assertTrue(follower_waiting.wait(3))
+                    release.set()
+                    first, second = leader.result(timeout=3), follower.result(timeout=3)
+            finally:
+                release.set()
+        self.assertEqual(first.games, second.games)
+        self.assertIsNot(first.games[0], second.games[0])
+        self.assertEqual([c[0] for c in self.fake.calls], ["extract_intent", "embed_queries", "rerank"])
+        self.assertFalse(ns._in_flight)
+
+    def test_failed_search_is_removed_from_in_flight(self):
+        self.fake.error = gemini.GeminiError("transient failure")
+        with self.assertRaises(gemini.GeminiError):
+            search_full("complex query", 4, 60)
+        self.assertFalse(ns._in_flight)
+        self.fake.error = None
+        self.assertTrue(natural_search("complex query", 4, 60))
+
     def test_exclude_mechanics_removes_games(self):
         self.fake.intent = QueryIntent("co-op", exclude_mechanics=("Dice Rolling",))
         games = natural_search("q", 4, 120)
@@ -130,8 +373,6 @@ class NaturalSearchTest(unittest.TestCase):
         finally:
             ns.MIN_REVIEWS = original
         self.assertEqual(games[0]["BGGId"], int(eng.df.at[idx, "BGGId"]))
-        for g in games:
-            self.assertTrue(g["GameWeight"] == 0 or g["GameWeight"] <= 1.5 + ns.WEIGHT_MARGIN)
 
     def test_sanitize_drops_unknown_and_fixes_weights(self):
         s = sanitize_intent(
@@ -184,7 +425,7 @@ class NaturalSearchTest(unittest.TestCase):
 
     def test_unavailable_without_client(self):
         set_client(None)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(gemini.GeminiError):
             natural_search("co-op", 4, 60)
 
     def test_index_rejected_on_model_mismatch(self):
@@ -244,13 +485,13 @@ class AudienceSignalTest(unittest.TestCase):
         s = sanitize_intent(QueryIntent("a", categories=("family", "Nope")), "q")
         self.assertEqual(s.categories, ("Family",))
 
-    def test_age_max_filters_known_ages(self):
-        self.fake.intent = QueryIntent("family fun", age_max=8)
+    def test_required_age_filters_unknown_and_over_limit_ages(self):
+        self.fake.intent = QueryIntent("family fun", required_age_max=8)
         games = natural_search("q", 4, 120)
         self.assertEqual(len(games), 5)
         for g in games:
             age = eng.df.loc[eng.df["BGGId"] == g["BGGId"], "ComAgeRec"].iloc[0]
-            self.assertTrue(age == 0 or age <= 8 + ns.AGE_MARGIN)
+            self.assertTrue(0 < age <= 8)
 
     def test_keyword_ranking_query(self):
         self.fake.intent = QueryIntent("", keywords=("Star Wars",), sort="popularity")
@@ -285,13 +526,13 @@ class AudienceSignalTest(unittest.TestCase):
         unique_name = ~eng._names_lower.duplicated(keep=False).to_numpy()
         a = int(np.flatnonzero(mask & has_word & fits & unique_name)[0])
         b = int(np.flatnonzero(mask & ~has_word & fits & unique_name)[0])
-        keep = {int(eng.df.at[a, "BGGId"]), int(eng.df.at[b, "BGGId"])}
-        exclude = [int(i) for i in eng.df["BGGId"] if int(i) not in keep]
+        present = np.zeros(len(eng.df), dtype=bool)
+        present[[a, b]] = True
         ns.set_index(ns.GeminiIndex(vectors=np.tile(np.eye(1, 8, dtype=np.float32), (len(eng.df), 1)),
-                                    present=np.ones(len(eng.df), dtype=bool)))
+                                    present=present))
         self.fake.intent = QueryIntent("something", terms=("zombies",))
         with mock.patch.object(eng, "rating_score", lambda idx: np.zeros(len(idx))):
-            games = natural_search("q", players, minutes, exclude_ids=exclude)
+            games = natural_search("q", players, minutes)
         self.assertEqual(len(games), 2)
         self.assertEqual(games[0]["BGGId"], int(eng.df.at[a, "BGGId"]))
         self.assertGreater(games[0]["Score"], games[1]["Score"])
@@ -643,14 +884,26 @@ class RerankSearchTest(unittest.TestCase):
         self.assertIsNone(r.web)
         self.assertEqual(len(self.rerank_calls()[-1][2]), ns.SHORTLIST_SIZE)
 
-    def test_pads_to_five_and_flags_weak(self):
+    def test_returns_only_approved_games_and_flags_weak(self):
         short = self.shortlist()
         self.fake.rerank_result = gemini.RerankResult("Read as: x.", tuple(short[3:5]), False)
         r = search_full("co-op", 4, 60)
-        self.assertEqual(len(r.games), 5)
-        self.assertEqual([g["BGGId"] for g in r.games[:2]], short[3:5])
+        self.assertEqual([g["BGGId"] for g in r.games], short[3:5])
         self.assertTrue(r.weak_match)
-        self.assertEqual(len({g["BGGId"] for g in r.games}), 5)
+
+    def test_semantic_ranking_can_reject_every_candidate(self):
+        self.fake.intent = QueryIntent("cryptocurrency mining", sort="popularity", terms=("cryptocurrency",))
+        self.fake.rerank_result = gemini.RerankResult("Read as: cryptocurrency.", (), True)
+        r = search_full("most popular cryptocurrency game", 4, 60)
+        self.assertEqual(r.games, [])
+        self.assertTrue(r.weak_match)
+
+    def test_rerank_failure_with_only_semantic_candidates_raises(self):
+        self.fake.intent = QueryIntent("cryptocurrency mining")
+        self.fake.rerank_error = gemini.GeminiError("boom")
+        with self.assertRaises(gemini.GeminiError):
+            natural_search("cryptocurrency", 4, 60)
+
 
     def test_model_weak_flag_passes_through(self):
         short = self.shortlist()
@@ -687,7 +940,7 @@ class RerankSearchTest(unittest.TestCase):
         self.assertEqual(second.interpretation, "Read as: x.")
         self.assertEqual(len(self.rerank_calls()), 1)
 
-    def test_refresh_cache_miss_calls_again_without_storing(self):
+    def test_identical_refresh_reuses_its_validated_shortlist(self):
         first = search_full("co-op", 4, 60)
         shown = [g["BGGId"] for g in first.games]
         ns._rerank_cache.clear()
@@ -696,31 +949,69 @@ class RerankSearchTest(unittest.TestCase):
         self.assertEqual(len(self.rerank_calls()), 1)
         self.assertIsNone(ns._rerank_cache.get(("co-op", 4, 0, 60)))
         search_full("co-op", 4, 60, exclude_ids=shown)
+        self.assertEqual(len(self.rerank_calls()), 1)
+
+    def test_refresh_only_reviews_new_candidates_after_cache_is_exhausted(self):
+        self.fake.rerank_result = gemini.RerankResult("Read as: x.", (int(eng.df.at[idx_of("Pandemic"), "BGGId"]),), True)
+        first = search_full("co-op", 4, 60)
+        self.assertEqual(len(first.games), 1)
+        seen = {g["bgg_id"] for g in self.rerank_calls()[-1][2]}
+        self.fake.rerank_result = None
+        second = search_full("co-op", 4, 60, exclude_ids=[first.games[0]["BGGId"]])
+        self.assertTrue(second.games)
+        self.assertEqual(len(self.rerank_calls()), 2)
+        self.assertFalse(seen & {g["bgg_id"] for g in self.rerank_calls()[-1][2]})
+
+    def test_refresh_tops_up_partial_approval_without_rechecking_a_candidate(self):
+        initial = self.shortlist()
+        self.fake.rerank_result = gemini.RerankResult("Read as: shared mission.", tuple(initial[:7]), False)
+        first = search_full("co-op", 4, 60)
+        self.fake.rerank_result = None
+        shown = [g["BGGId"] for g in first.games]
+        refresh = search_full("co-op", 4, 60, exclude_ids=shown)
+        self.assertEqual([g["BGGId"] for g in refresh.games[:2]], initial[5:7])
+        self.assertEqual(len(refresh.games), 5)
+        self.assertEqual(refresh.interpretation, first.interpretation)
+        checked = {g["bgg_id"] for g in self.rerank_calls()[0][2]}
+        added = {g["bgg_id"] for g in self.rerank_calls()[1][2]}
+        self.assertFalse(checked & added)
+        self.assertEqual(len(self.rerank_calls()), 2)
+        self.assertEqual(search_full("co-op", 4, 60, exclude_ids=shown), refresh)
+        self.assertEqual(len(self.rerank_calls()), 2)
+
+    def test_refresh_reuses_a_short_approved_page_without_another_call(self):
+        ids = self.shortlist()[:9]
+        self.fake.rerank_result = gemini.RerankResult("Read as: x.", tuple(ids), False)
+        first = search_full("co-op", 4, 60)
+        shown = [g["BGGId"] for g in first.games]
+        refresh = search_full("co-op", 4, 60, exclude_ids=shown)
+        self.assertEqual([g["BGGId"] for g in refresh.games], ids[5:])
+        self.assertEqual(len(self.rerank_calls()), 1)
+
+    def test_failed_refresh_counts_against_attempt_budget(self):
+        ids = self.shortlist()[:5]
+        self.fake.rerank_result = gemini.RerankResult("Read as: x.", tuple(ids), False)
+        first = search_full("co-op", 4, 60)
+        shown = [g["BGGId"] for g in first.games]
+        self.fake.rerank_error = gemini.GeminiError("unavailable")
+        with mock.patch.object(ns, "MAX_REFRESH_BATCHES", 1):
+            for _ in range(2):
+                with self.assertRaises(gemini.GeminiError):
+                    search_full("co-op", 4, 60, exclude_ids=shown)
         self.assertEqual(len(self.rerank_calls()), 2)
 
     def test_first_page_is_cached_by_normalized_query(self):
         search_full(" Co-Op ", 4, 60)
         self.assertIsNotNone(ns._rerank_cache.get(("co-op", 4, 0, 60)))
 
-    def test_rerank_failure_falls_back(self):
-        short = self.shortlist()
-        want = tuple(reversed(short[:8]))
-        self.fake.rerank_result = gemini.RerankResult("Read as: x.", want, False)
-        reranked = [g["BGGId"] for g in search_full("co-op", 4, 60).games]
-        ns.clear_caches()
-        self.fake.rerank_result = None
+    def test_rerank_failure_does_not_return_unapproved_results(self):
         self.fake.rerank_error = gemini.GeminiError("boom")
-        r = search_full("co-op", 4, 60)
-        got = [g["BGGId"] for g in r.games]
-        self.assertEqual(len(got), 5)
-        self.assertNotEqual(got, reranked)  # 재정렬 순서를 쓰지 않는다
-        self.assertEqual(reranked, list(want[:5]))
-        self.assertTrue(set(got) <= set(short))
-        self.assertIsNone(r.interpretation)
-        self.assertIs(r.weak_match, False)
+        with self.assertRaises(gemini.GeminiError):
+            search_full("co-op", 4, 60)
         self.assertIsNone(ns._rerank_cache.get(("co-op", 4, 0, 60)))
 
-    def test_rerank_timeout_falls_back(self):
+
+    def test_rerank_timeout_does_not_return_unapproved_results(self):
         real = self.fake.rerank
 
         def slow(query, games, *a, **kw):
@@ -729,11 +1020,10 @@ class RerankSearchTest(unittest.TestCase):
 
         self.fake.rerank = slow
         ns.RERANK_WALL_SECONDS = 0.05
-        r = search_full("co-op", 4, 60)
-        self.assertEqual(len(r.games), 5)
-        self.assertIsNone(r.interpretation)
-        self.assertFalse(r.weak_match)
+        with self.assertRaises(gemini.GeminiError):
+            search_full("co-op", 4, 60)
         self.assertIsNone(ns._rerank_cache.get(("co-op", 4, 0, 60)))
+
 
     def test_rerank_receives_players_and_max_time(self):
         search_full("co-op", 3, 45)
@@ -786,12 +1076,16 @@ class RerankSearchTest(unittest.TestCase):
         raw = ("direct conflict", "갈등", "DIRECT CONFLICT", "high luck", "a", "b", "c", "d")
         s = sanitize_intent(QueryIntent("cozy game", avoid=raw), "q")
         self.assertEqual(s.avoid, ("direct conflict", "high luck", "a", "b", "c"))
+        combined = sanitize_intent(QueryIntent("", avoid=("High luck",), excluded_gameplay=(" high   luck ",)), "운이 없는 게임")
+        self.assertEqual(combined.search_text, "")
+        self.assertEqual(combined.excluded_gameplay, ("high luck",))
+        self.assertTrue(combined.needs_semantic_validation)
 
-    def test_budget_exhausted_for_rerank_falls_back(self):
+    def test_budget_exhausted_for_rerank_does_not_return_unapproved_results(self):
         self.fake.rerank_error = gemini.BudgetExceeded("limit")
-        r = search_full("co-op", 4, 60)
-        self.assertEqual(len(r.games), 5)
-        self.assertIsNone(r.interpretation)
+        with self.assertRaises(gemini.GeminiError):
+            search_full("co-op", 4, 60)
+
 
     def test_ranking_query_skips_rerank(self):
         self.fake.intent = QueryIntent("", sort="popularity")
@@ -1014,10 +1308,10 @@ class WebSearchNaturalTest(unittest.TestCase):
         self.answer(self.short_names[10:13])
         self.assertFalse(search_full("co-op", 4, 60).weak_match)
 
-    def test_rerank_unexpected_error_falls_back(self):
+    def test_unexpected_rerank_error_does_not_return_unapproved_results(self):
         self.fake.rerank_error = RuntimeError("boom")
-        r = search_full("co-op", 4, 60)
-        self.assertEqual(len(r.games), 5)
+        with self.assertRaises(gemini.GeminiError):
+            search_full("co-op", 4, 60)
 
 
 if __name__ == "__main__":

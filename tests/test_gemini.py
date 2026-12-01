@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import unittest
@@ -57,6 +58,30 @@ class IntentParsingTest(unittest.TestCase):
         self.assertEqual(i.exclude_themes, ("1", "War"))
         self.assertEqual((i.weight_min, i.weight_max), (None, 2.0))
         self.assertEqual(gemini._intent_from_dict({}).search_text, "")
+
+    def test_requires_cooperation_is_a_boolean(self):
+        self.assertTrue(gemini._intent_from_dict({"requires_cooperation": True}).requires_cooperation)
+        for value in (False, None, "false"):
+            self.assertFalse(gemini._intent_from_dict({"requires_cooperation": value}).requires_cooperation)
+
+    def test_parses_strict_constraints_separately_from_preferences(self):
+        intent = gemini._intent_from_dict({
+            "required_mechanics": ["Deduction"],
+            "include_mechanics": ["Trading"],
+            "exclude_categories": ["War"],
+            "required_weight_max": 2.5,
+            "weight_max": 2.0,
+            "required_player_count": 4,
+            "excluded_player_counts": [2, False, -1, "3"],
+            "needs_semantic_validation": True,
+        })
+        self.assertEqual(intent.required_mechanics, ("Deduction",))
+        self.assertEqual(intent.include_mechanics, ("Trading",))
+        self.assertEqual(intent.exclude_categories, ("War",))
+        self.assertEqual((intent.required_weight_max, intent.weight_max), (2.5, 2.0))
+        self.assertEqual(intent.required_player_count, 4)
+        self.assertEqual(intent.excluded_player_counts, (2,))
+        self.assertTrue(intent.needs_semantic_validation)
 
     def test_web_query_parsed(self):
         self.assertEqual(gemini._intent_from_dict({"web_query": "South Korean board games"}).web_query,
@@ -179,6 +204,57 @@ class RerankParsingTest(unittest.TestCase):
         client._generate = lambda *a, **k: data
         return client
 
+    def test_grounding_checks_quoted_source_for_each_game(self):
+        client = self._client({
+            "interpretation": "Read as: tactical teamwork.",
+            "ranked_ids": [1, 2, 3, 4],
+            "evidence": [
+                {"bgg_id": 1, "quote": "players survive together by sharing supplies"},
+                {"bgg_id": 2, "quote": "players survive together by sharing supplies"},
+                {"bgg_id": 3, "quote": "players survive together by sharing supplies"},
+                {"bgg_id": 4, "quote": "generic"},
+            ],
+        })
+        games = [
+            {"bgg_id": 1, "description": "Players survive together by sharing supplies and food."},
+            {"bgg_id": 2, "description": "Another game.", "profile": "players survive together by sharing supplies"},
+            {"bgg_id": 4, "description": "A generic game."},
+        ]
+        self.assertEqual(client.rerank("teamwork", games).grounded_ids, (1,))
+
+    def test_grounding_requires_a_verified_quote_for_each_condition(self):
+        games = [
+            {"bgg_id": i, "description": "Keep your allegiance secret and convince rival players you are an ally."}
+            for i in (1, 2, 3)
+        ]
+        first_quote = "Keep your allegiance secret"
+        second_quote = "convince rival players you are an ally"
+        client = self._client({
+            "interpretation": "Read as: conceal allegiance and actively mislead.",
+            "ranked_ids": [1, 2, 3],
+            "evidence": [
+                {"bgg_id": 1, "condition": 0, "quote": first_quote},
+                {"bgg_id": 1, "condition": 1, "quote": second_quote},
+                {"bgg_id": 2, "condition": 0, "quote": first_quote},
+                {"bgg_id": 2, "condition": 1, "quote": "Invented gameplay about making alliances"},
+                {"bgg_id": 3, "condition": 0, "quote": first_quote},
+                {"bgg_id": 3, "condition": 0, "quote": second_quote},
+            ],
+        })
+        intent = gemini.QueryIntent("secret loyalty", required_gameplay=("hidden allegiance", "misdirection"))
+        self.assertEqual(client.rerank("우리 편인 척한다", games, intent=intent).grounded_ids, (1,))
+
+    def test_extra_output_budget_only_for_multiple_evidence_conditions(self):
+        client = self._client({"interpretation": "", "ranked_ids": [], "weak_match": True})
+        with mock.patch.object(client, "_generate", wraps=client._generate) as generate:
+            for clauses, limit in (
+                ((), gemini.RERANK_MAX_TOKENS),
+                (("share resources",), gemini.RERANK_MAX_TOKENS),
+                (("share resources", "win together"), gemini.MULTI_CONDITION_RERANK_MAX_TOKENS),
+            ):
+                client.rerank("teamwork", [], intent=gemini.QueryIntent("teamwork", required_gameplay=clauses))
+                self.assertEqual(generate.call_args.args[3], limit)
+
     def test_rerank_result_parsing(self):
         out = self._client(
             {"interpretation": "Read as: x", "ranked_ids": [3, "4"], "weak_match": True}
@@ -221,6 +297,21 @@ class RerankParsingTest(unittest.TestCase):
         # 상한 없는 마지막 칸 (2 hr or more)
         client.rerank("q", [], players=2, max_time=None, min_time=120)
         self.assertIn("Selected filters: 2 players, 120+ min", seen["prompt"])
+
+    def test_rerank_prompt_shares_columns_and_preserves_optional_facts(self):
+        seen = []
+        client = self._client({})
+        client._generate = lambda model, prompt, *args: (
+            seen.append(prompt) or {"interpretation": "", "ranked_ids": [], "weak_match": True}
+        )
+        games = [
+            {"bgg_id": 3, "name": "A", "mechanics": ["Cooperative Game"]},
+            {"bgg_id": 4, "name": "B", "mechanics": [], "web_mentioned": True},
+        ]
+        client.rerank("협력 게임", games)
+        table = json.loads(seen[0].split("\nGames: ", 1)[1])
+        decoded = [dict(zip(table["columns"], row)) for row in table["rows"]]
+        self.assertEqual(decoded, [{**games[0], "web_mentioned": None}, games[1]])
 
 
 def _web_client(resp, seen=None):

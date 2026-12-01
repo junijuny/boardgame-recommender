@@ -11,7 +11,7 @@ Thinking: ThinkingLevel.MINIMAL is accepted; thinking_budget=0 is rejected.
 import json
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import numpy as np
@@ -33,6 +33,7 @@ PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
 RERANK_MODEL = "gemini-3.8-flash"
 RERANK_TIMEOUT_SECONDS = 20
 RERANK_MAX_TOKENS = 1024
+MULTI_CONDITION_RERANK_MAX_TOKENS = 2400
 WEB_MODEL = "gemini-3.5-flash-lite"
 WEB_TIMEOUT_SECONDS = 8  # 벽시계 상한 (natural_search 가 건다)
 WEB_SDK_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부한다
@@ -66,6 +67,21 @@ class QueryIntent:
     needs_web: bool = False
     web_query: str = ""
     exact_players: bool = False
+    requires_cooperation: bool = False
+    required_mechanics: tuple[str, ...] = ()
+    required_themes: tuple[str, ...] = ()
+    required_categories: tuple[str, ...] = ()
+    exclude_categories: tuple[str, ...] = ()
+    required_weight_min: float | None = None
+    required_weight_max: float | None = None
+    required_age_max: float | None = None
+    required_player_count: int | None = None
+    excluded_player_counts: tuple[int, ...] = ()
+    needs_semantic_validation: bool = False
+    required_play_traits: tuple[str, ...] = ()
+    required_gameplay: tuple[str, ...] = ()
+    preferred_gameplay: tuple[str, ...] = ()
+    excluded_gameplay: tuple[str, ...] = ()
     avoid: tuple[str, ...] = ()
 
 
@@ -91,7 +107,10 @@ class RerankResult:
     interpretation: str
     ranked_ids: tuple[int, ...]
     weak_match: bool
+    grounded_ids: tuple[int, ...] = ()
 
+
+PLAY_TRAITS = ("joint_survival", "hidden_identity", "bluffing", "beginner_friendly", "betrayal")
 
 CATEGORY_NAMES = ("Thematic", "Strategy", "War", "Family", "CGS", "Abstract", "Party", "Childrens")
 SORT_OPTIONS = ("relevance", "popularity", "rating", "newest")
@@ -134,6 +153,7 @@ class GeminiClient(Protocol):
         players: int | None = None,
         max_time: int | None = None,
         min_time: int | None = None,
+        intent: QueryIntent | None = None,
     ) -> RerankResult: ...
 
     def web_search(self, query: str) -> WebAnswer: ...
@@ -153,11 +173,13 @@ Rules:
   or bluffing party game; "할머니, 할아버지와" -> calm, accessible classic family game with easy rules;
   "우정 파괴" -> cutthroat betrayal and direct player conflict).
   Do not add requirements the request does not imply. Translate Korean meaning into English.
+  Describe what a fitting game does. Keep rejected gameplay in excluded fields so the retrieval
+  text does not attract games whose main activity is unwanted.
   If the request has no genre or gameplay aspect at all (only "famous", "best rated", "newest" etc.),
   set search_text to an empty string.
   A game type defined by player count ("two-player game", "head-to-head", "solo game", 2인용, 혼자 하는)
-  IS a gameplay aspect: keep it in search_text (e.g. "a game designed for exactly two players, head-to-head")
-  even when sort is popularity, rating or newest.
+  IS a gameplay aspect: preserve actual interaction (e.g. head-to-head play) in search_text
+  even when sort is popularity, rating or newest. Do not turn player support into exclusivity.
 - sort: how to rank the results.
   "popularity" for famous / popular / well-known / classic / everyone plays it (e.g. 유명한, 인기 있는, 국민 게임).
   "rating" for best rated / highest rated / masterpiece / best ever (e.g. 평점 높은, 명작). This means the BGG
@@ -175,17 +197,46 @@ Rules:
   country or community. False for genre, mood, audience and ranking requests.
 - web_query: when needs_web is true, a short English web search query for the request (e.g.
   "board games designed by South Korean designers"); otherwise an empty string.
-- exact_players: true only when the request specifically asks for a game designed specifically for
-  a single player count (e.g. "two-player game", "head-to-head", "duel", "solo game", 2인용, 1인용,
-  혼자 하는 게임), else false.
-- Ignore plain player counts and play time (e.g. "for 4 players", "30 minutes"); the UI supplies them.
-- Weight is BGG complexity on a 1-5 scale. Map "light/easy" (e.g. 가벼운) to a low range such as 1.0-2.5,
-  and "heavy/complex" to a high range such as 3.5-5.0. Leave weight_min/weight_max null if not implied.
-- include_*/exclude_*: only tags clearly implied by the request. "No dice" means exclude Dice Rolling.
-  Use only names from the allowed lists.
-- avoid: up to 5 short English phrases for elements, moods, themes, or traits the request explicitly
-  wants to avoid (e.g. "direct conflict", "high luck", "player elimination", "heavy reading",
-  "fantasy theme"); empty list if none.
+- required_player_count: the exact number of players a game must be designed for, only for a mandatory
+  dedicated-player-count request. exact_players means this same requirement when no number is given.
+  Mere support, a preference, "not necessarily two-player only", and alternatives must not set either field.
+  Use excluded_player_counts for explicitly rejected dedicated counts, not ordinary supported counts.
+- requires_cooperation: true only if playing toward a shared objective is mandatory. Do not use it
+  for optional cooperation, competitive alliances, or cooperative/competitive alternatives.
+- Understand interaction and audience even without a board-game term. Shared effort to stay alive is
+  not player-versus-player survival. Concealing one's role or allegiance is not general deduction;
+  misleading other players is not just keeping information private. Newcomers wanting an easy
+  session need straightforward rules, with shorter time a preference within the selected interval.
+- required_play_traits: use joint_survival, hidden_identity, bluffing, or beginner_friendly when
+  the corresponding gameplay or accessibility is central to the request. Use betrayal when turning
+  against a partner, team, or alliance is part of play. Use an empty list for
+  pure preferences, negated mentions, or traits that are only one branch of an alternative.
+  For example, deception and concealed allegiance in one request are two separate checks.
+- required_gameplay, preferred_gameplay, excluded_gameplay: short English clauses for gameplay
+  that tags and numeric fields cannot prove. Capture each independent condition separately and
+  preserve the scope of negation. Put 'A or B' in one clause. Use excluded_gameplay for the
+  unwanted behavior in positive words (e.g. 'winning depends mostly on random draws').
+  Low luck still allows randomness; strategic choices must influence outcomes substantially.
+  Distinguish betrayal of teammates from ordinary competition and active deception from secrecy.
+  For novice access, distinguish teachable rules from a preference for shorter sessions.
+  Do not duplicate conditions that can be fully checked by metadata.
+- Preserve the scope of negatives and alternatives. "A without B" still requests A.
+  "Prefer A, but B is fine" is not a requirement for A. Never invert dislikes into preferences.
+- Ordinary player count and playtime come from the UI.
+- required_mechanics/themes/categories: canonical tags that must ALL be present. Avoid forcing a tag
+  for one branch of an OR, or a tag that is just a proxy for a requirement. For example, a strategy
+  preference alone does not require the Strategy category. Competitive play is not proved by the
+  absence of a cooperative tag. Use exclude_mechanics/themes/categories for explicit prohibitions.
+- include_mechanics/themes and categories are preferences, even if other conditions are mandatory.
+  Use canonical tags from the allowed lists. "No dice" excludes Dice Rolling.
+- Weight is BGG complexity (1-5). weight_min/max and age_max are preferences; use required_weight_min/max
+  and required_age_max for mandatory difficulty or age limits. Leave bounds unset unless requested.
+- needs_semantic_validation: true if some mandatory or excluded gameplay, theme, or alternative
+  cannot be checked completely by the structured fields. Keep that requirement in search_text.
+  For a ranking request with only fully structured constraints and no gameplay preferences, leave
+  search_text empty to skip embedding and reranking.
+- avoid: optional additional short English exclusion phrases, up to five; do not repeat
+  excluded_gameplay. Prefer the latter for nuanced requirements and preserve the same scope.
 Allowed mechanics: {mechanics}
 Allowed themes: {themes}
 Allowed categories: {categories}
@@ -222,7 +273,21 @@ Games: {games}
 
 RERANK_PROMPT = """You re-rank candidate board games for a search request (any language, often Korean).
 Rules:
-- ranked_ids: bgg_ids of the games that fit the request, best fit first. Omit poor fits. At most 20 ids.
+- ranked_ids: IDs with evidence for every mandatory condition and no evidence of a prohibited feature.
+  Compare gameplay and objective, not title words. Abstain when evidence is insufficient to judge a
+  mandatory condition. Use preferences to order eligible games. Return fewer IDs if needed, at most 20.
+- evidence: when a required concept cannot be verified from structured metadata alone, for each
+  accepted game give one short verbatim excerpt from its description that anchors the remaining
+  gameplay conditions. Generic mood, title overlap, and profile text are not evidence. If an
+  essential aspect remains unsubstantiated, omit the ID. If additional structured intent is supplied,
+  return a separate evidence entry with a zero-based integer condition for each required_gameplay
+  clause, in its given order. A quote may support several clauses. For an exclusion, actively
+  look for counterevidence; where facts are too thin to judge, omit the game. Use the original
+  request to check for missed constraints and resolve ambiguity in the extracted intent.
+  For an unstructured request with no enumerated clauses, cite the original request's defining
+  gameplay. For a fully structured request, omit evidence.
+- Evaluate winning and interaction together: teams competing for a winner are not everyone surviving
+  together, hidden clues are not concealed player identities, and a short game can still be difficult.
 - interpretation: one English sentence starting with "Read as:" saying how you understood the request.
   Do not mention any game names.
 - weak_match: true when fewer than 3 of the games fit the request well, else false.
@@ -232,21 +297,22 @@ Rules:
   (b) the request asks for a specific subject or domain (e.g. a specific modern technology, sport, or
       profession) that fewer than 3 candidates actually feature, even if a sub-word or metaphor overlaps
       (e.g. physical ore mining is NOT cryptocurrency mining).
-- Judge only from the facts given for each game (including profile, mechanics, themes, categories,
-  franchise, designers, designer_countries, text_dependency when present); do not rely on outside
-  knowledge of the games.
-- Strictly respect negations, exclusions, and contrasts in the request (e.g. "no luck", "no conflict",
-  "without dice", "X 말고", "X 없는"): omit or strongly demote games whose mechanics, themes, or
-  profile feature what the user wants to avoid.
-- Pay close attention to implicit situational and cultural context (who is playing, occasion, mood,
-  and desired tension/simplicity).
-- When Selected filters are given, prefer games whose good_players includes the selected player count
-  and whose playtime fits comfortably.
+- Judge only from supplied evidence. Prefer the Description excerpt and structured fields.
+  The generated profile can suggest a play style, but cannot override those facts or independently
+  prove narrow topics or exclusions.
+- Treat Selected filters as authoritative for ordinary player count and playtime. Ignore conflicting
+  ordinary counts or durations in the request. Among eligible games, prefer good_players matches
+  and games that fit comfortably within the time limit.
+- If none fit the requested subject or gameplay, return an empty ranked_ids list.
+- Use text_dependency and supplied franchise or designer facts when relevant.
+- Strictly respect negations, exclusions, and contrasts. Consider the social context and scope;
+  omit games that violate an explicit exclusion.
 - When multiple games fit equally well, prefer well-known, well-reviewed representative games.
 - web_mentioned, when present, only means the game was mentioned on the web for this request; it is a
   weak hint, not proof of fit, and takes priority over profile designer metadata when both appear.
 Request: {query}
 Selected filters: {filters}
+Each row in Games follows the order in columns. Null means a fact is unavailable.
 Games: {games}
 """
 
@@ -311,6 +377,30 @@ def _sort(value) -> str:
     return value if value in SORT_OPTIONS else "relevance"
 
 
+def _grounded_ids(games, evidence, conditions: int = 0) -> tuple[int, ...]:
+    descriptions = {
+        game["bgg_id"]: " ".join(str(game.get("description") or "").casefold().split())
+        for game in games
+    }
+    grounded = {}
+    for item in evidence or ():
+        if not isinstance(item, dict) or type(item.get("bgg_id")) is not int:
+            continue
+        game_id = item["bgg_id"]
+        quote = item.get("quote")
+        if isinstance(quote, str):
+            text = " ".join(quote.casefold().split())
+            if len(text.split()) >= 4 and text in descriptions.get(game_id, ""):
+                condition = item.get("condition")
+                if not conditions or (type(condition) is int and 0 <= condition < conditions):
+                    grounded.setdefault(game_id, set()).add(condition if conditions else None)
+    return tuple(game_id for game_id, covered in grounded.items() if len(covered) >= conditions)
+
+
+def _player_count(value) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
 def _intent_from_dict(data: dict) -> QueryIntent:
     try:
         search_text = data.get("search_text")
@@ -330,7 +420,25 @@ def _intent_from_dict(data: dict) -> QueryIntent:
             terms=_tags(data.get("terms")),
             needs_web=bool(data.get("needs_web")),
             web_query="" if data.get("web_query") is None else str(data.get("web_query")),
-            exact_players=bool(data.get("exact_players")),
+            exact_players=data.get("exact_players") is True,
+            requires_cooperation=data.get("requires_cooperation") is True,
+            required_mechanics=_tags(data.get("required_mechanics")),
+            required_themes=_tags(data.get("required_themes")),
+            required_categories=_tags(data.get("required_categories")),
+            exclude_categories=_tags(data.get("exclude_categories")),
+            required_weight_min=_opt_float(data.get("required_weight_min")),
+            required_weight_max=_opt_float(data.get("required_weight_max")),
+            required_age_max=_opt_float(data.get("required_age_max")),
+            required_player_count=_player_count(data.get("required_player_count")),
+            excluded_player_counts=tuple(
+                count for value in (data.get("excluded_player_counts") or ())
+                if (count := _player_count(value)) is not None
+            ),
+            needs_semantic_validation=data.get("needs_semantic_validation") is True,
+            required_play_traits=_tags(data.get("required_play_traits")),
+            required_gameplay=_tags(data.get("required_gameplay")),
+            preferred_gameplay=_tags(data.get("preferred_gameplay")),
+            excluded_gameplay=_tags(data.get("excluded_gameplay")),
             avoid=_tags(data.get("avoid")),
         )
     except (TypeError, ValueError, AttributeError) as exc:
@@ -338,11 +446,11 @@ def _intent_from_dict(data: dict) -> QueryIntent:
 
 
 class GoogleGeminiClient:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, http_options=None):
         from google import genai
 
         self._types = genai.types
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(api_key=api_key, http_options=http_options)
         self.usage = {"calls": 0, "prompt_tokens": 0, "output_tokens": 0}  # 오프라인 작업 비용 집계용
 
     def _http_options(self, timeout_seconds: int = TIMEOUT_SECONDS):
@@ -404,9 +512,27 @@ class GoogleGeminiClient:
                 "needs_web": {"type": "BOOLEAN"},
                 "web_query": {"type": "STRING"},
                 "exact_players": {"type": "BOOLEAN"},
+                "requires_cooperation": {"type": "BOOLEAN"},
+                "required_mechanics": _tag_array(),
+                "required_themes": _tag_array(),
+                "required_categories": _tag_array(),
+                "exclude_categories": _tag_array(),
+                "required_weight_min": {"type": "NUMBER", "nullable": True},
+                "required_weight_max": {"type": "NUMBER", "nullable": True},
+                "required_age_max": {"type": "NUMBER", "nullable": True},
+                "required_player_count": {"type": "INTEGER", "nullable": True},
+                "excluded_player_counts": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                "needs_semantic_validation": {"type": "BOOLEAN"},
+                "required_play_traits": {"type": "ARRAY", "items": {"type": "STRING", "enum": list(PLAY_TRAITS)}},
+                "required_gameplay": _tag_array(),
+                "preferred_gameplay": _tag_array(),
+                "excluded_gameplay": _tag_array(),
                 "avoid": _tag_array(),
             },
-            "required": ["search_text"],
+            "required": [
+                "search_text", "requires_cooperation", "needs_semantic_validation",
+                "required_gameplay", "preferred_gameplay", "excluded_gameplay",
+            ],
         }
         data = self._generate(EXTRACT_MODEL, EXTRACT_PROMPT.format(
                 query=query,
@@ -414,7 +540,18 @@ class GoogleGeminiClient:
                 themes=json.dumps(list(theme_names), ensure_ascii=False),
                 categories=json.dumps(list(CATEGORY_NAMES)),
             ), schema, EXTRACT_MAX_TOKENS)
-        return _intent_from_dict(data)
+        intent = _intent_from_dict(data)
+        has_structured_subject = any((
+            intent.required_gameplay, intent.preferred_gameplay, intent.excluded_gameplay,
+            intent.required_mechanics, intent.required_themes, intent.required_categories,
+            intent.required_play_traits, intent.requires_cooperation, intent.exact_players,
+            intent.required_player_count, intent.keywords, intent.needs_web,
+        ))
+        if intent.search_text.strip() and not has_structured_subject:
+            # A rewrite alone cannot distinguish a missing constraint from a
+            # broad request. Ask reranking to ground the original gameplay.
+            intent = replace(intent, needs_semantic_validation=True)
+        return intent
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         t = self._types
@@ -514,13 +651,25 @@ class GoogleGeminiClient:
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GeminiError(f"Unexpected profile response: {exc}") from exc
 
-    def rerank(self, query, games, players=None, max_time=None, min_time=None) -> RerankResult:
+    def rerank(self, query, games, players=None, max_time=None, min_time=None, intent=None) -> RerankResult:
         # 검색 도구는 쓰지 않는다
         schema = {
             "type": "OBJECT",
             "properties": {
                 "interpretation": {"type": "STRING"},
                 "ranked_ids": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                "evidence": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "bgg_id": {"type": "INTEGER"},
+                            "quote": {"type": "STRING"},
+                            "condition": {"type": "INTEGER"},
+                        },
+                        "required": ["bgg_id", "quote"],
+                    },
+                },
                 "weak_match": {"type": "BOOLEAN"},
             },
             "required": ["interpretation", "ranked_ids", "weak_match"],
@@ -538,18 +687,30 @@ class GoogleGeminiClient:
             # 상한 없는 마지막 칸 (예: 2 hr or more)은 하한만 알린다
             filter_parts.append(f"{min_time}+ min")
         filters = ", ".join(filter_parts) if filter_parts else "none"
+        columns = list(dict.fromkeys(key for game in games for key in game))
+        table = {"columns": columns, "rows": [[game.get(key) for key in columns] for game in games]}
+        if intent is not None:
+            clauses = {
+                "required_gameplay": intent.required_gameplay,
+                "preferred_gameplay": intent.preferred_gameplay,
+                "excluded_gameplay": intent.excluded_gameplay,
+            }
+            query = f"{query}\nExtracted gameplay intent: {json.dumps(clauses, ensure_ascii=False)}"
         prompt = RERANK_PROMPT.format(
-            query=query, filters=filters, games=json.dumps(list(games), ensure_ascii=False)
+            query=query, filters=filters, games=json.dumps(table, ensure_ascii=False, separators=(",", ":"))
         )
-        data = self._generate(
-            RERANK_MODEL, prompt, schema, RERANK_MAX_TOKENS, RERANK_TIMEOUT_SECONDS
-        )
+        condition_count = len(intent.required_gameplay) if intent else 0
+        token_limit = MULTI_CONDITION_RERANK_MAX_TOKENS if condition_count > 1 else RERANK_MAX_TOKENS
+        data = self._generate(RERANK_MODEL, prompt, schema, token_limit, RERANK_TIMEOUT_SECONDS)
         try:
             interpretation = data["interpretation"]
             return RerankResult(
                 interpretation="" if interpretation is None else str(interpretation),
                 ranked_ids=tuple(int(i) for i in data["ranked_ids"]),
                 weak_match=bool(data.get("weak_match")),
+                grounded_ids=_grounded_ids(
+                    games, data.get("evidence"), condition_count,
+                ),
             )
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GeminiError(f"Unexpected rerank response: {exc}") from exc
