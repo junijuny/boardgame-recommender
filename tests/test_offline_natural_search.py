@@ -44,6 +44,52 @@ class OfflineNaturalSearchTest(unittest.TestCase):
                 if ko.search_text != korean:
                     self.assertEqual(ko, en)
 
+    def test_dice_negation_never_becomes_a_positive_tag(self):
+        for query in (
+            "주사위를 사용하지 않는 협력 게임",
+            "협동 게임, 주사위를 쓰지 않는",
+            "주사위를 굴리지 않고 협력하는 게임",
+            "a cooperative game without any dice",
+            "strategy game, dice-free",
+            "운보다 실력과 전략이 중요하고 주사위를 사용하지 않는 게임",
+            "cooperative escape rooms with no dice",
+        ):
+            with self.subTest(query=query):
+                intent = self.double.extract_intent(query, (), ())
+                self.assertIn("Dice Rolling", intent.exclude_mechanics)
+                self.assertNotIn("Dice Rolling", intent.required_mechanics)
+                self.assertNotIn("dice", intent.search_text.casefold())
+
+    def test_explicit_crime_inquiry_requires_both_subject_and_investigation(self):
+        facts = [
+            {"bgg_id": 1, "description": "The players gather clues to identify the murderer."},
+            {"bgg_id": 2, "description": "Compare clues to calculate the value of the potion."},
+            {"bgg_id": 3, "description": "The players are criminals competing to steal a prize."},
+        ]
+        result = self.double.rerank("identify the culprit from clues", facts)
+        self.assertEqual(result.ranked_ids, (1,))
+        self.assertEqual(result.grounded_ids, (1,))
+
+    def test_shared_crisis_excludes_an_explicit_opposing_player(self):
+        facts = [
+            {"bgg_id": 1, "mechanics": ["Cooperative Game"],
+             "description": "Players work together to defeat the monsters."},
+            {"bgg_id": 2, "mechanics": ["Cooperative Game"],
+             "description": "Players try to defeat the monsters. One player acts as the overlord."},
+        ]
+        result = self.double.rerank("cooperative game to overcome a shared crisis", facts)
+        self.assertEqual(result.ranked_ids, (1,))
+
+    def test_elimination_exclusion_needs_affirmative_evidence_of_continued_play(self):
+        facts = [
+            {"bgg_id": 1, "mechanics": ["Party"], "description": "There is no player elimination in this game."},
+            {"bgg_id": 2, "mechanics": ["Party"], "description": "Everyone starts with three action cards."},
+            {"bgg_id": 3, "mechanics": ["Player Elimination"], "description": "There is no player elimination in this game."},
+        ]
+        result = self.double.rerank("a game without player elimination", facts)
+        self.assertEqual(result.ranked_ids, (1,))
+        self.assertEqual(result.grounded_ids, (1,))
+
     def test_grounding_is_literal_and_negated_excerpt_is_not_evidence(self):
         facts = [
             {"bgg_id": 1, "description": "One player is a traitor who sabotages their teammates."},
