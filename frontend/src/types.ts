@@ -169,6 +169,7 @@ export interface ExplainResponse {
 
 // 백엔드가 오류일 때 돌려주는 바디 (FastAPI의 HTTPException)
 export interface ApiErrorBody {
+  reason?: string;
   detail?: string;
 }
 

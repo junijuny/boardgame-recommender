@@ -114,6 +114,22 @@ class NaturalApiTest(unittest.TestCase):
         self.assertEqual(r.status_code, 404)
         self.assertEqual(r.json()["detail"], "No games match the selected conditions")
 
+    def test_player_time_and_description_no_match_are_distinct(self):
+        no_ui = client.post("/search/natural", json={**BODY, "players": 10000})
+        self.assertEqual(no_ui.status_code, 404)
+        self.assertEqual(no_ui.json()["reason"], "player_time_no_match")
+        self.fake.rerank_result = gemini.RerankResult("", (), True)
+        no_description = client.post("/search/natural", json=BODY)
+        self.assertEqual(no_description.status_code, 404)
+        self.assertEqual(no_description.json()["reason"], "description_no_match")
+
+    def test_proposed_candidate_without_evidence_is_validation_unavailable(self):
+        self.fake.intent = QueryIntent("specific gameplay", needs_semantic_validation=True)
+        response = client.post("/search/natural", json=BODY)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["reason"], "validation_unavailable")
+        self.assertEqual(response.json()["detail"], "Natural language search is temporarily unavailable")
+
     def test_required_cooperation_survives_refresh_in_multiple_languages(self):
         for query in (
             "팀원들이 협력해서 위기를 해결하는 보드게임을 추천해 주세요",
@@ -235,15 +251,29 @@ class NaturalApiTest(unittest.TestCase):
         self.fake.calls.clear()
         exhausted = client.post("/search/natural", json=refresh_body)
         self.assertEqual(exhausted.status_code, 404)
+        self.assertEqual(exhausted.json()["reason"], "refresh_exhausted")
         self.assertEqual(exhausted.json()["detail"], "No games match the selected conditions")
         self.assertEqual(self.fake.calls, [])
 
         index.present[idx_of("Ghost Stories")] = True
         outage = client.post("/search/natural", json=refresh_body)
         self.assertEqual(outage.status_code, 503)
+        self.assertEqual(outage.json()["reason"], "service_unavailable")
         self.assertEqual(outage.json()["detail"], "Natural language search is temporarily unavailable")
         self.assertEqual([call[0] for call in self.fake.calls], ["rerank"])
 
+
+    def test_refresh_with_unreviewed_games_is_not_reported_as_exhausted(self):
+        from unittest.mock import patch
+
+        set_client(SelectiveGeminiClient(QueryIntent("a shared objective"), self.fake.query_vector))
+        first = client.post("/search/natural", json=BODY)
+        self.assertEqual(first.status_code, 200)
+        shown = [g["BGGId"] for g in first.json()["games"]]
+        with patch.object(ns, "MAX_REFRESH_BATCHES", 0):
+            response = client.post("/search/natural", json={**BODY, "exclude_ids": shown})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["reason"], "validation_unavailable")
 
     def test_gemini_error_is_503(self):
         self.fake.error = GeminiError("boom")

@@ -256,6 +256,19 @@ function DescriptionError({ error, afterRefresh, onRetry, onStartOver }: Descrip
   const status = response?.status;
   const detail = response?.data?.detail;
 
+  const reason = response?.data?.reason;
+  if (reason === "description_no_match") {
+    return <ErrorNotice message="No games match this description within the selected filters." />;
+  }
+  if (reason === "validation_unavailable") {
+    return <ErrorNotice message="We couldn't verify any games against your description." />;
+  }
+  if (reason === "refresh_exhausted") {
+    return <NoMatchNotice afterRefresh onStartOver={onStartOver} />;
+  }
+  if (reason === "player_time_no_match") {
+    return <NoMatchNotice afterRefresh={false} onStartOver={onStartOver} />;
+  }
   if (status === 404 && detail === "No games match the selected conditions") {
     return <NoMatchNotice afterRefresh={afterRefresh} onStartOver={onStartOver} />;
   }
@@ -263,7 +276,7 @@ function DescriptionError({ error, afterRefresh, onRetry, onStartOver }: Descrip
     return <ErrorNotice message="Too many searches. Wait a minute and try again." />;
   }
   if (status === 503) {
-    return <ErrorNotice message='Description search is unavailable right now. Try "By game" instead.' />;
+    return <ErrorNotice message='Description search is temporarily unavailable. Try again or use "By game".' onRetry={onRetry} />;
   }
   if (status === 400 || status === 422) {
     return <ErrorNotice message="Check the description, player count and play time." />;

@@ -108,6 +108,7 @@ class RerankResult:
     ranked_ids: tuple[int, ...]
     weak_match: bool
     grounded_ids: tuple[int, ...] = ()
+    validation_failed: bool = False
 
 
 PLAY_TRAITS = ("joint_survival", "hidden_identity", "bluffing", "beginner_friendly", "betrayal")

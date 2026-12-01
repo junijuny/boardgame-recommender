@@ -143,6 +143,7 @@ class NaturalResult:
     weak_match: bool
     shortlist_ids: list[int]
     web: dict | None = None
+    empty_reason: str | None = None
 
 
 @dataclass
@@ -662,27 +663,33 @@ def _search(
     if index is None:
         raise RuntimeError("Natural language search is not available")
     local_intent = _local_intent(query)
-    client = gemini.get_client() if local_intent is None else None
-    if local_intent is None and client is None:
-        raise gemini.GeminiError("Gemini client is not configured")
     if top_n <= 0:
         return _empty_result()
 
     df = eng.df
-    mask = eng._condition_mask(players, max_time, MIN_RATING, min_time).to_numpy() & index.present
+    ui_mask = eng._condition_mask(players, max_time, 0, min_time).to_numpy()
+    if not ui_mask.any():
+        return _empty_result("player_time_no_match")
+    mask = ui_mask & index.present & (df["BayesAvgRating"].to_numpy() >= MIN_RATING)
     mask &= df["NumUserRatings"].to_numpy() >= MIN_REVIEWS
+    if not mask.any():
+        return _empty_result()
+    no_match_reason = "refresh_exhausted" if exclude_ids else "description_no_match"
     if exclude_ids:
         mask &= eng.exclude_mask(exclude_ids).to_numpy()
 
     if not mask.any():
-        return _empty_result()
+        return _empty_result(no_match_reason)
 
+    client = gemini.get_client() if local_intent is None else None
+    if local_intent is None and client is None:
+        raise gemini.GeminiError("Gemini client is not configured")
     intent = local_intent or _get_intent(client, query)
     guided = bool(intent.required_gameplay or intent.preferred_gameplay or intent.excluded_gameplay)
     sort_column = SORT_COLUMNS.get(intent.sort)
     required_count = intent.required_player_count
     if required_count is not None and required_count != players:
-        return _empty_result()
+        return _empty_result(no_match_reason)
     min_players = df["MinPlayers"].to_numpy()
     max_players = df["MaxPlayers"].to_numpy()
     dedicated = min_players == max_players
@@ -723,7 +730,7 @@ def _search(
     if intent.required_play_traits and not intent.required_gameplay:
         cand_idx = cand_idx[_play_evidence(cand_idx, intent.required_play_traits)]
     if len(cand_idx) == 0:
-        return _empty_result()
+        return _empty_result(no_match_reason)
 
     # 웹 근거 결과는 응답에만 쓰고 캐시·로그에 남기지 않는다.
     use_web = intent.needs_web and allow_web and web_search_enabled()
@@ -746,7 +753,7 @@ def _search(
             if sort_column or len(set(series.KEYS[cand_idx[keep]])) >= META_HARD_MIN:
                 cand_idx = cand_idx[keep]
                 if len(cand_idx) == 0:
-                    return _empty_result()
+                    return _empty_result(no_match_reason)
             elif keep.any():
                 meta_pin = keep
 
@@ -762,7 +769,7 @@ def _search(
     if sort_column and intent.keywords and not intent.search_text and web_info is None:
         cand_idx = cand_idx[keyword_hits(cand_idx, intent.keywords).all(axis=1)]
         if not len(cand_idx):
-            return _empty_result()
+            return _empty_result(no_match_reason)
 
     tag_hits = np.zeros(len(cand_idx))
     weighted_hits = np.zeros(len(cand_idx))
@@ -839,6 +846,7 @@ def _search(
 
     interpretation: str | None = None
     weak_match = False
+    result = None
     if sort_column:
         ranked_limit = SORT_POOL if exclude_ids and embedding is not None else SHORTLIST_SIZE
         ranked = _sorted_positions(
@@ -890,13 +898,16 @@ def _search(
         if result is None:
             if len(shortlist_rows):
                 raise gemini.GeminiError("Unable to validate ranked candidates")
-            return _empty_result()
+            return _empty_result(no_match_reason)
         picked = _compose_page(result.ranked_ids, cand_idx, top_n)
         interpretation = result.interpretation or None
         weak_match = result.weak_match or len(picked) < min(top_n, 3)
 
-    if not len(shortlist_rows) and not len(picked):
-        return _empty_result()
+    empty_reason = None
+    if not len(picked):
+        empty_reason = "validation_unavailable" if result is not None and result.validation_failed else no_match_reason
+        if not len(shortlist_rows):
+            return _empty_result(empty_reason)
 
     if web_info is not None:
         # 웹 검색이 성공했는데 이번 페이지에 웹이 확인한 게임이 3개 미만이면 약한 일치로 알린다
@@ -918,11 +929,11 @@ def _search(
         record["SortedBy"] = intent.sort
         results.append(record)
     shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[list(shortlist_rows)]]
-    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info)
+    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info, empty_reason)
 
 
-def _empty_result() -> NaturalResult:
-    return NaturalResult([], None, False, [], None)
+def _empty_result(reason: str = "description_no_match") -> NaturalResult:
+    return NaturalResult([], None, False, [], empty_reason=reason)
 
 
 def _web_lookup(query: str):
@@ -974,8 +985,12 @@ def _rerank_page(key, query, rows, excluded, web_ids, use_cache, require_groundi
     attempts = (_rerank_cache.get(attempt_key) or 0) if refresh and use_cache else 0
     if available_approvals >= min(page_size, MIN_REFRESH_APPROVALS) or not batch or attempts >= MAX_REFRESH_BATCHES:
         if not available_approvals:
-            # A spent budget after failed calls does not prove the pool is exhausted.
-            return None, batch if attempts > len(history) else ()
+            # Classify interrupted review separately from a fully checked pool.
+            if attempts > len(history):
+                raise gemini.GeminiError("Unable to validate ranked candidates")
+            if batch or any(result.validation_failed for result, _ in pages):
+                return gemini.RerankResult("", (), True, validation_failed=True), ()
+            return None, ()
         result = gemini.RerankResult(previous.interpretation, approved, previous.weak_match)
         checked_set = set(checked)
         available = tuple(int(row) for row in rows if row in checked_set)
@@ -999,13 +1014,18 @@ def _rerank_page(key, query, rows, excluded, web_ids, use_cache, require_groundi
     if require_grounding:
         grounded = set(result.grounded_ids)
         ids = tuple(game_id for game_id in result.ranked_ids if game_id in grounded)
-        result = gemini.RerankResult(result.interpretation, ids, result.weak_match)
+        result = gemini.RerankResult(
+            result.interpretation, ids, result.weak_match,
+            validation_failed=result.validation_failed or bool(result.ranked_ids and not ids),
+        )
     if refresh:
         if use_cache:
             _rerank_cache.put(history_key, (*history, (result, batch)))
         interpretation = previous.interpretation if previous else result.interpretation
         weak_match = result.weak_match and (previous is None or previous.weak_match)
-        result = gemini.RerankResult(interpretation, tuple(dict.fromkeys((*approved, *result.ranked_ids))), weak_match)
+        ranked_ids = tuple(dict.fromkeys((*approved, *result.ranked_ids)))
+        incomplete = result.validation_failed or any(previous_result.validation_failed for previous_result, _ in pages)
+        result = gemini.RerankResult(interpretation, ranked_ids, weak_match, validation_failed=incomplete)
     page = (result, batch)
     if use_cache:
         _rerank_cache.put(request_key, page)

@@ -5,6 +5,7 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -355,16 +356,22 @@ def search_natural(body: NaturalSearchRequest, request: Request):
             top_n=5,
         )
     except gemini.GeminiError:
-        raise HTTPException(
-            status_code=503,
-            detail="Natural language search is temporarily unavailable"
-        )
+        return JSONResponse(status_code=503, content={
+            "detail": "Natural language search is temporarily unavailable",
+            "reason": "service_unavailable",
+        })
 
     if not result.games:
-        raise HTTPException(
-            status_code=404,
-            detail="No games match the selected conditions"
-        )
+        reason = result.empty_reason or "description_no_match"
+        if reason == "validation_unavailable":
+            return JSONResponse(status_code=503, content={
+                "detail": "Natural language search is temporarily unavailable",
+                "reason": reason,
+            })
+        return JSONResponse(status_code=404, content={
+            "detail": "No games match the selected conditions",
+            "reason": reason,
+        })
 
     return {
         "games": result.games,

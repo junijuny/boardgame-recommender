@@ -118,4 +118,5 @@ def rerank(
         ranked_ids=tuple(ids[:RERANK_MAX_IDS]),
         weak_match=bool(raw.weak_match),
         grounded_ids=tuple(i for i in raw.grounded_ids if i in allowed),
+        validation_failed=raw.validation_failed,
     )
