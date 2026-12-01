@@ -6,6 +6,8 @@
 import argparse
 import dataclasses
 import json
+import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,8 @@ QUERY_FILE = DATA_DIR / "natural_eval_queries.json"
 CACHE_FILE = DATA_DIR / "natural_eval_cache.json"
 RESULTS_DIR = DATA_DIR / "natural_eval_results"
 K = 5
+QUERY_RETRY_ATTEMPTS = 3
+QUERY_RETRY_DELAY_SECONDS = 2.0
 
 
 def hit_at_k(ids: list[int], good: set[int], k: int) -> bool:
@@ -70,15 +74,43 @@ def _summarize(rows: list[dict]) -> dict:
     }
 
 
+def _search_with_retry(
+    search,
+    entry: dict,
+    attempts: int = QUERY_RETRY_ATTEMPTS,
+    retry_delay: float = QUERY_RETRY_DELAY_SECONDS,
+):
+    """일시적 GeminiError(504 등)만 백오프 재시도한다. 예산 소진(BudgetExceeded)은 즉시 중단."""
+    total = max(1, attempts)
+    for attempt in range(1, total + 1):
+        try:
+            # 근거 검색 결과는 평가에 쓸 수 없다: 웹 검색은 항상 끈다
+            return search(entry["query"], entry["players"], entry["max_time"], top_n=K, allow_web=False)
+        except gemini.BudgetExceeded:
+            raise
+        except gemini.GeminiError as exc:
+            if attempt >= total:
+                raise
+            wait = retry_delay * (2 ** (attempt - 1))
+            print(f"Warning: retrying '{entry['query']}' ({attempt}/{total}) in {wait:.1f}s: {exc}")
+            if wait > 0:
+                time.sleep(wait)
+
+
 def run(
-    entries: list[dict], label: str, search=natural_search.natural_search, recall_n: int | None = None
+    entries: list[dict],
+    label: str,
+    search=natural_search.natural_search,
+    recall_n: int | None = None,
+    on_step=None,
+    retries: int = QUERY_RETRY_ATTEMPTS,
+    retry_delay: float = QUERY_RETRY_DELAY_SECONDS,
 ) -> dict:
     limit = natural_search.SHORTLIST_SIZE if recall_n is None else recall_n
     per_query = []
     for entry in entries:
         good, bad = set(entry["good"]), set(entry["bad"])
-        # 근거 검색 결과는 평가에 쓸 수 없다: 웹 검색은 항상 끈다
-        found = search(entry["query"], entry["players"], entry["max_time"], top_n=K, allow_web=False)
+        found = _search_with_retry(search, entry, attempts=retries, retry_delay=retry_delay)
         rows = found.games
         top = [int(r["BGGId"]) for r in rows][:K]
         # 재현율은 재정렬 전 후보 묶음(상위 recall_n)에서 계산한다
@@ -97,6 +129,8 @@ def run(
             "weak_match": bool(found.weak_match),
             "expect_weak_match": entry["expect_weak_match"],
         })
+        if on_step is not None:
+            on_step()
     summary = _summarize(per_query)
     summary["by_type"] = {
         t: _summarize([r for r in per_query if r["type"] == t])
@@ -128,7 +162,9 @@ class DiskCache:
             "intents": {k: dataclasses.asdict(v) for k, v in natural_search._intent_cache._data.items()},
             "vectors": {k: v.tolist() for k, v in natural_search._vector_cache._data.items()},
         }
-        self.path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
 
 
 def _fmt(value) -> str:
@@ -157,7 +193,7 @@ def main() -> None:
     cache = DiskCache(CACHE_FILE)
     cache.load(fresh_intents=args.fresh_intents)
     try:
-        result = run(entries, args.label)
+        result = run(entries, args.label, on_step=cache.save)
     finally:
         cache.save()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)

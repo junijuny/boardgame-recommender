@@ -193,15 +193,20 @@ class RerankParsingTest(unittest.TestCase):
         seen = {}
         client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
 
-        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=10):
+        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=10, **kwargs):
             seen["model"] = model
             seen["prompt"] = prompt
+            seen["timeout_seconds"] = timeout_seconds
+            seen["retry_attempts"] = kwargs.get("retry_attempts")
             return {"interpretation": "Read as: x", "ranked_ids": [], "weak_match": True}
 
         client._generate = fake_generate
-        client.rerank("q", [], players=2, max_time=45)
+        client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], players=2, max_time=45)
         self.assertEqual(seen["model"], "gemini-3.8-flash")
+        self.assertEqual(seen["timeout_seconds"], gemini.RERANK_TIMEOUT_SECONDS)
+        self.assertEqual(seen["retry_attempts"], gemini.RERANK_RETRY_ATTEMPTS)
         self.assertIn("Selected filters: 2 players, up to 45 min", seen["prompt"])
+        self.assertIn('[{"bgg_id":1,"name":"Catan"}]', seen["prompt"])
         self.assertIn("absurd, impossible", seen["prompt"])
         self.assertIn("specific subject or domain", seen["prompt"])
 
@@ -209,7 +214,7 @@ class RerankParsingTest(unittest.TestCase):
         seen = {}
         client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
 
-        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=10):
+        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=10, **kwargs):
             seen["prompt"] = prompt
             return {"interpretation": "Read as: x", "ranked_ids": [], "weak_match": False}
 
@@ -221,6 +226,21 @@ class RerankParsingTest(unittest.TestCase):
         # 상한 없는 마지막 칸 (2 hr or more)
         client.rerank("q", [], players=2, max_time=None, min_time=120)
         self.assertIn("Selected filters: 2 players, 120+ min", seen["prompt"])
+
+    def test_http_options_and_retry_config(self):
+        from google.genai import types
+
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        client._types = types
+        default_opts = client._http_options()
+        self.assertEqual(default_opts.timeout, gemini.TIMEOUT_SECONDS * 1000)
+        self.assertIsNone(default_opts.retry_options)
+        rerank_opts = client._http_options(gemini.RERANK_TIMEOUT_SECONDS, retry_attempts=gemini.RERANK_RETRY_ATTEMPTS)
+        self.assertEqual(rerank_opts.timeout, gemini.RERANK_TIMEOUT_SECONDS * 1000)
+        self.assertEqual(rerank_opts.retry_options.attempts, gemini.RERANK_RETRY_ATTEMPTS)
+        self.assertIn(504, rerank_opts.retry_options.http_status_codes)
+        web_opts = client._http_options(gemini.WEB_SDK_TIMEOUT_SECONDS, retry_attempts=1)
+        self.assertEqual(web_opts.retry_options.attempts, 1)
 
 
 def _web_client(resp, seen=None):

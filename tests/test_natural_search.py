@@ -1014,6 +1014,32 @@ class WebSearchNaturalTest(unittest.TestCase):
         self.answer(self.short_names[10:13])
         self.assertFalse(search_full("co-op", 4, 60).weak_match)
 
+    def test_web_lookup_and_embedding_run_in_parallel(self):
+        web_started = threading.Event()
+        embed_done = threading.Event()
+        real_lookup = ns.web_search.lookup
+        real_embed = self.fake.embed_queries
+        self.fake.intent = QueryIntent("cooperative puzzle game", needs_web=True)
+        self.answer(self.short_names[:2])
+
+        def slow_lookup(query):
+            web_started.set()
+            # 임베딩이 웹 검색이 끝나기 전에 먼저 완료되어야 병렬 실행이 검증된다
+            self.assertTrue(embed_done.wait(timeout=2.0))
+            return real_lookup(query)
+
+        def tracked_embed(texts):
+            self.assertTrue(web_started.wait(timeout=2.0))
+            out = real_embed(texts)
+            embed_done.set()
+            return out
+
+        self.fake.embed_queries = tracked_embed
+        with mock.patch.object(ns.web_search, "lookup", side_effect=slow_lookup):
+            r = search_full("협력 퍼즐 게임", 4, 60)
+        self.assertIsNotNone(r.web)
+        self.assertEqual(len(r.games), 5)
+
     def test_rerank_unexpected_error_falls_back(self):
         self.fake.rerank_error = RuntimeError("boom")
         r = search_full("co-op", 4, 60)

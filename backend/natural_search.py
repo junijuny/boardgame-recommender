@@ -4,6 +4,7 @@ import concurrent.futures
 import os
 import re
 import threading
+import time
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -51,7 +52,7 @@ PROFILE_DOC_VERSION = 1
 # 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
 SHORTLIST_SIZE = 35
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
-RERANK_WALL_SECONDS = 12
+RERANK_WALL_SECONDS = 18
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
 WEB_WALL_SECONDS = gemini.WEB_TIMEOUT_SECONDS
 # 웹 근거 id 가 이 개수 이상 필터를 통과하면 필수 조건, 미만이면 태그 하나로 쓴다
@@ -69,8 +70,8 @@ RANKING_COPY = {
     "rating": "Ranked by BGG rating.",
     "newest": "Ranked by release year.",
 }
-_rerank_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="rerank")
-_web_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="web")
+_rerank_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="rerank")
+_web_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="web")
 
 
 def web_search_enabled() -> bool:
@@ -434,14 +435,7 @@ def natural_search(
 
     intent = _get_intent(client, query)
     sort_column = SORT_COLUMNS.get(intent.sort)
-    # 웹 근거 결과는 이 응답에만 쓰고 캐시·로그에 남기지 않는다 (Gemini API 추가 약관)
-    use_web = bool(intent.needs_web) and allow_web and web_search_enabled()
-    web_ids: frozenset[int] = frozenset()
-    web_info: dict | None = None
-    if use_web:
-        found = _web_lookup(intent.web_query or query)
-        if found is not None:
-            web_ids, web_info = found
+    has_negation = bool(intent.exclude_mechanics or intent.exclude_themes or intent.avoid)
 
     df = eng.df
     mask = eng._condition_mask(players, max_time, MIN_RATING, min_time).to_numpy() & index.present
@@ -465,6 +459,27 @@ def natural_search(
     cand_idx = np.flatnonzero(mask)
     if len(cand_idx) == 0:
         return _empty_result()
+
+    # 웹 근거 결과는 이 응답에만 쓰고 캐시·로그에 남기지 않는다 (Gemini API 추가 약관)
+    # 웹 검색과 질의 임베딩은 서로 독립이므로 병렬로 실행해 전체 지연을 줄인다
+    use_web = bool(intent.needs_web) and allow_web and web_search_enabled()
+    web_ids: frozenset[int] = frozenset()
+    web_info: dict | None = None
+    prefetched_vec: np.ndarray | None = None
+    if use_web:
+        web_future = _web_pool.submit(web_search.lookup, intent.web_query or query)
+        web_deadline = time.monotonic() + WEB_WALL_SECONDS
+        if intent.search_text and not sort_column:
+            try:
+                prefetched_vec = _get_query_vector(
+                    client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
+                )
+            except Exception:
+                web_future.cancel()
+                raise
+        found = _collect_web_lookup(web_future, web_deadline)
+        if found is not None:
+            web_ids, web_info = found
 
     # 키워드가 프로필 메타데이터(시리즈·제작자·국가)에 걸리는 후보가 충분하면(META_HARD_MIN 시리즈 이상 또는 순위 질의)
     # 필수 조건으로 쓰고, 적으면 소프트 가점 + 후보 상단 고정으로 넘겨 전체 후보가 붕괴하는 것을 막는다.
@@ -555,9 +570,12 @@ def natural_search(
     # 부정·제외 조건이 있는 질의는 원문의 부정어가 밀집 벡터를 오염시키므로 긍정 search_text만 임베딩한다
     embedding = None
     if intent.search_text and not (sort_column and exact_applied and not include_total and not intent.terms):
-        has_negation = bool(intent.exclude_mechanics or intent.exclude_themes or intent.avoid)
-        query_vec = _get_query_vector(
-            client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
+        query_vec = (
+            prefetched_vec
+            if prefetched_vec is not None
+            else _get_query_vector(
+                client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
+            )
         )
         raw = index.vectors[cand_idx] @ query_vec
         if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
@@ -642,14 +660,20 @@ def _empty_result() -> NaturalResult:
     return NaturalResult([], None, False, [], None)
 
 
-def _web_lookup(query: str):
-    """웹 검색 (ids, 정보) 또는 None. 벽시계 상한을 넘기면 None"""
-    future = _web_pool.submit(web_search.lookup, query)
+def _collect_web_lookup(future: concurrent.futures.Future, deadline: float):
+    """진행 중인 웹 검색 결과를 deadline까지 기다린다. 실패·시간 초과면 None"""
+    remaining = max(0.0, deadline - time.monotonic())
     try:
-        return future.result(timeout=WEB_WALL_SECONDS)
+        return future.result(timeout=remaining)
     except Exception:  # 시간 초과 포함: 웹 검색 실패는 건너뛴다
         future.cancel()
         return None
+
+
+def _web_lookup(query: str):
+    """웹 검색 (ids, 정보) 또는 None. 벽시계 상한을 넘기면 None"""
+    future = _web_pool.submit(web_search.lookup, query)
+    return _collect_web_lookup(future, time.monotonic() + WEB_WALL_SECONDS)
 
 
 def _get_rerank(

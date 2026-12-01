@@ -109,6 +109,48 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(result["summary"]["by_type"]["no_answer"]["weak_match_rate"], 1.0)
         self.assertEqual(result["summary"]["by_type"]["genre"]["weak_match_rate"], 0.0)
 
+    def test_run_retries_transient_gemini_error_and_checkpoints(self):
+        gid = bgg_id("Pandemic")
+        rows = [{"BGGId": gid, "Name": "Pandemic"}]
+        entries = [
+            {"query": "q1", "type": "genre", "players": 4, "max_time": 120,
+             "good": [gid], "bad": [], "expect_weak_match": False},
+            {"query": "q2", "type": "genre", "players": 4, "max_time": 120,
+             "good": [gid], "bad": [], "expect_weak_match": False},
+        ]
+        attempts = {"q1": 0, "q2": 0}
+        steps = 0
+
+        def flaky(q, p, t, top_n, allow_web):
+            attempts[q] += 1
+            if q == "q1" and attempts[q] < 2:
+                raise ev.gemini.GeminiError("504 DEADLINE_EXCEEDED")
+            return ns.NaturalResult(rows, None, False, [gid], None)
+
+        def on_step():
+            nonlocal steps
+            steps += 1
+
+        result = ev.run(entries, "retry-test", search=flaky, on_step=on_step, retries=3, retry_delay=0)
+        self.assertEqual(attempts, {"q1": 2, "q2": 1})
+        self.assertEqual(steps, 2)
+        self.assertEqual(result["summary"]["hit_at_5"], 1.0)
+
+    def test_run_does_not_retry_budget_exceeded(self):
+        gid = bgg_id("Pandemic")
+        entry = {"query": "q1", "type": "genre", "players": 4, "max_time": 120,
+                 "good": [gid], "bad": [], "expect_weak_match": False}
+        calls = 0
+
+        def exhausted(q, p, t, top_n, allow_web):
+            nonlocal calls
+            calls += 1
+            raise ev.gemini.BudgetExceeded("limit")
+
+        with self.assertRaises(ev.gemini.BudgetExceeded):
+            ev.run([entry], "budget-test", search=exhausted, retries=3, retry_delay=0)
+        self.assertEqual(calls, 1)
+
 
 class DiskCacheTest(unittest.TestCase):
     def setUp(self):

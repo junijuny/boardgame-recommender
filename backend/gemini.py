@@ -25,18 +25,23 @@ EXTRACT_MODEL = "gemini-3.8-flash"
 EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
-TIMEOUT_SECONDS = 20
+TIMEOUT_SECONDS = 35
 EXTRACT_MAX_TOKENS = 640
 EXPLAIN_MAX_TOKENS = 1024
 PROFILE_MODEL = "gemini-3.5-flash-lite"
 PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
 RERANK_MODEL = "gemini-3.8-flash"
-RERANK_TIMEOUT_SECONDS = 20
+RERANK_TIMEOUT_SECONDS = 30
 RERANK_MAX_TOKENS = 1024
 WEB_MODEL = "gemini-3.5-flash-lite"
 WEB_TIMEOUT_SECONDS = 8  # 벽시계 상한 (natural_search 가 건다)
 WEB_SDK_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부한다
 WEB_MAX_TOKENS = 1024
+RETRY_ATTEMPTS = 3
+RERANK_RETRY_ATTEMPTS = 2
+RETRY_INITIAL_DELAY = 1.0
+RETRY_MAX_DELAY = 4.0
+RETRY_STATUS_CODES = (408, 429, 500, 502, 503, 504)
 
 
 class GeminiError(Exception):
@@ -337,17 +342,36 @@ def _intent_from_dict(data: dict) -> QueryIntent:
         raise GeminiError(f"Unexpected intent response: {exc}") from exc
 
 
+def _compact_json(obj) -> str:
+    """프롬프트 내 JSON 직렬화 시 불필요한 공백을 빼 정보 손실 없이 토큰을 줄인다."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
 class GoogleGeminiClient:
     def __init__(self, api_key: str):
         from google import genai
 
         self._types = genai.types
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=self._types.HttpOptions(retry_options=self._retry_options(RETRY_ATTEMPTS)),
+        )
         self.usage = {"calls": 0, "prompt_tokens": 0, "output_tokens": 0}  # 오프라인 작업 비용 집계용
 
-    def _http_options(self, timeout_seconds: int = TIMEOUT_SECONDS):
+    def _retry_options(self, attempts: int):
+        return self._types.HttpRetryOptions(
+            attempts=attempts,
+            initial_delay=RETRY_INITIAL_DELAY,
+            max_delay=RETRY_MAX_DELAY,
+            http_status_codes=list(RETRY_STATUS_CODES),
+        )
+
+    def _http_options(self, timeout_seconds: int = TIMEOUT_SECONDS, retry_attempts: int | None = None):
         # HttpOptions.timeout 단위는 밀리초
-        return self._types.HttpOptions(timeout=timeout_seconds * 1000)
+        kwargs: dict = {"timeout": timeout_seconds * 1000}
+        if retry_attempts is not None and hasattr(self._types, "HttpRetryOptions"):
+            kwargs["retry_options"] = self._retry_options(retry_attempts)
+        return self._types.HttpOptions(**kwargs)
 
     def _thinking_level(self, model: str):
         t = self._types.ThinkingLevel
@@ -360,6 +384,7 @@ class GoogleGeminiClient:
         schema: dict,
         max_output_tokens: int,
         timeout_seconds: int = TIMEOUT_SECONDS,
+        retry_attempts: int | None = None,
     ) -> dict:
         t = self._types
         try:
@@ -371,7 +396,7 @@ class GoogleGeminiClient:
                     response_schema=schema,
                     max_output_tokens=max_output_tokens,
                     thinking_config=t.ThinkingConfig(thinking_level=self._thinking_level(model)),
-                    http_options=self._http_options(timeout_seconds),
+                    http_options=self._http_options(timeout_seconds, retry_attempts=retry_attempts),
                 ),
             )
             meta = getattr(resp, "usage_metadata", None)
@@ -410,9 +435,9 @@ class GoogleGeminiClient:
         }
         data = self._generate(EXTRACT_MODEL, EXTRACT_PROMPT.format(
                 query=query,
-                mechanics=json.dumps(list(mechanic_names), ensure_ascii=False),
-                themes=json.dumps(list(theme_names), ensure_ascii=False),
-                categories=json.dumps(list(CATEGORY_NAMES)),
+                mechanics=_compact_json(list(mechanic_names)),
+                themes=_compact_json(list(theme_names)),
+                categories=_compact_json(list(CATEGORY_NAMES)),
             ), schema, EXTRACT_MAX_TOKENS)
         return _intent_from_dict(data)
 
@@ -469,8 +494,8 @@ class GoogleGeminiClient:
             mode_rule=MODE_RULES[mode],
             weak_rule=weak_match_rule(weak_match),
             basis=basis,
-            basis_facts=json.dumps(basis_facts, ensure_ascii=False),
-            games=json.dumps(list(games), ensure_ascii=False),
+            basis_facts=_compact_json(basis_facts),
+            games=_compact_json(list(games)),
         )
         data = self._generate(EXPLAIN_MODEL, prompt, schema, EXPLAIN_MAX_TOKENS)
         try:
@@ -506,7 +531,7 @@ class GoogleGeminiClient:
             },
             "required": ["profiles"],
         }
-        prompt = PROFILE_PROMPT.format(games=json.dumps(list(games), ensure_ascii=False))
+        prompt = PROFILE_PROMPT.format(games=_compact_json(list(games)))
         data = self._generate(PROFILE_MODEL, prompt, schema, PROFILE_MAX_TOKENS)
         try:
             out = (_profile_from_dict(r) for r in data["profiles"])
@@ -539,10 +564,15 @@ class GoogleGeminiClient:
             filter_parts.append(f"{min_time}+ min")
         filters = ", ".join(filter_parts) if filter_parts else "none"
         prompt = RERANK_PROMPT.format(
-            query=query, filters=filters, games=json.dumps(list(games), ensure_ascii=False)
+            query=query, filters=filters, games=_compact_json(list(games))
         )
         data = self._generate(
-            RERANK_MODEL, prompt, schema, RERANK_MAX_TOKENS, RERANK_TIMEOUT_SECONDS
+            RERANK_MODEL,
+            prompt,
+            schema,
+            RERANK_MAX_TOKENS,
+            RERANK_TIMEOUT_SECONDS,
+            retry_attempts=RERANK_RETRY_ATTEMPTS,
         )
         try:
             interpretation = data["interpretation"]
@@ -565,7 +595,7 @@ class GoogleGeminiClient:
                     tools=[t.Tool(google_search=t.GoogleSearch())],
                     max_output_tokens=WEB_MAX_TOKENS,
                     thinking_config=t.ThinkingConfig(thinking_level=t.ThinkingLevel.MINIMAL),
-                    http_options=self._http_options(WEB_SDK_TIMEOUT_SECONDS),
+                    http_options=self._http_options(WEB_SDK_TIMEOUT_SECONDS, retry_attempts=1),
                 ),
             )
             self.usage["calls"] += 1
