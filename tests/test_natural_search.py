@@ -100,6 +100,22 @@ class NaturalSearchTest(unittest.TestCase):
                 games = natural_search("fun", 4, max_time, min_time=min_time)
                 self.assertIn(bgg_id, [g["BGGId"] for g in games])
 
+    def test_open_ended_embedding_uses_a_smaller_rating_prior(self):
+        candidates = np.array([0, 1])
+        similarity = np.array([0.7, 0.5])
+        with (
+            mock.patch.object(eng, "rating_score", return_value=np.array([0.0, 1.0])),
+            mock.patch.object(ns, "_soft_score", return_value=np.zeros(2)),
+        ):
+            text_intent = QueryIntent("a novel gameplay description")
+            explicit_intent = QueryIntent("joint survival", required_play_traits=("joint_survival",))
+            open_ended = ns._relevance_score(candidates, 4, text_intent, similarity, True)
+            explicit = ns._relevance_score(candidates, 4, explicit_intent, similarity, True)
+            no_embedding = ns._relevance_score(candidates, 4, text_intent, similarity, False)
+        self.assertGreater(open_ended[0], open_ended[1])
+        self.assertLess(explicit[0], explicit[1])
+        np.testing.assert_array_equal(explicit, no_embedding)
+
     def test_empty_hard_filter_skips_all_gemini_calls(self):
         self.fake.intent = QueryIntent("award winner", needs_web=True)
         self.assertEqual(natural_search("award winner", 4, 1), [])

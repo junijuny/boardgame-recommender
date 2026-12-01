@@ -576,6 +576,25 @@ def _soft_score(cand_idx: np.ndarray, players: int, intent: gemini.QueryIntent) 
     return np.mean(signals, axis=0)
 
 
+def _relevance_score(
+    cand_idx: np.ndarray, players: int, intent: gemini.QueryIntent, similarity: np.ndarray,
+    has_embedding: bool,
+) -> np.ndarray:
+    # Keep the original blend for candidates with explicit gameplay or reliable local evidence.
+    # When the open-ended text is the primary retrieval signal, reduce the popularity prior.
+    open_ended = has_embedding and not (
+        intent.required_play_traits or intent.required_gameplay or intent.keywords or intent.needs_web
+    )
+    similarity_weight, rating_weight, soft_weight = (
+        (0.80, 0.10, 0.10) if open_ended else (SIMILARITY_WEIGHT, RATING_WEIGHT, SOFT_WEIGHT)
+    )
+    return (
+        similarity_weight * similarity
+        + rating_weight * eng.rating_score(cand_idx)
+        + soft_weight * _soft_score(cand_idx, players, intent)
+    )
+
+
 def _normalize_embedding(raw: np.ndarray) -> np.ndarray:
     """임베딩 유사도를 0~1로 환산. 단일 최댓값 이상치 왜곡과 소규모 풀 과절단을 막기 위해 백분위(25~99%)를 쓴다."""
     if len(raw) >= 4:
@@ -850,11 +869,7 @@ def _search(
         score = np.zeros(len(cand_idx))
         score[ranked] = 1.0 - np.arange(len(ranked)) / max(len(ranked), 1)
     else:
-        score = (
-            SIMILARITY_WEIGHT * similarity
-            + RATING_WEIGHT * eng.rating_score(cand_idx)
-            + SOFT_WEIGHT * _soft_score(cand_idx, players, intent)
-        )
+        score = _relevance_score(cand_idx, players, intent, similarity, embedding is not None)
         # 같은 시리즈(확장·버전·외전)는 한 게임만 남기고 다양화한다
         ordered = group_series(cand_idx, score, tag_hits, "NumUserRatings")
         pin = web_tag if (web_tag is not None and web_tag.any()) else meta_pin
