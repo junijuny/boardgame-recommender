@@ -68,8 +68,34 @@ jobs:
             --set-env-vars "^@^ALLOWED_ORIGINS=${{ env.ALLOWED_ORIGINS }}@GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}@GEMINI_DAILY_CALL_LIMIT=300@WEB_SEARCH_DAILY_LIMIT=100"
 
       - name: 배포 URL 확인
+        id: service
         run: |
           URL=$(gcloud run services describe "${{ env.SERVICE_NAME }}" \
             --region "${{ env.REGION }}" \
             --format="value(status.url)")
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
           echo "Cloud Run URL: $URL"
+
+      - name: Cloud Scheduler 워밍업 작업 동기화 (주 사용 시간대 09:00~23:50 KST, 10분 간격)
+        continue-on-error: true
+        env:
+          SERVICE_URL: ${{ steps.service.outputs.url }}
+          JOB_NAME: boardgame-recommender-warmup
+        run: |
+          if gcloud scheduler jobs describe "${JOB_NAME}" --location "${{ env.REGION }}" >/dev/null 2>&1; then
+            gcloud scheduler jobs update http "${JOB_NAME}" \
+              --location "${{ env.REGION }}" \
+              --schedule "*/10 9-23 * * *" \
+              --time-zone "Asia/Seoul" \
+              --uri "${SERVICE_URL}/" \
+              --http-method GET \
+              --attempt-deadline 60s
+          else
+            gcloud scheduler jobs create http "${JOB_NAME}" \
+              --location "${{ env.REGION }}" \
+              --schedule "*/10 9-23 * * *" \
+              --time-zone "Asia/Seoul" \
+              --uri "${SERVICE_URL}/" \
+              --http-method GET \
+              --attempt-deadline 60s
+          fi

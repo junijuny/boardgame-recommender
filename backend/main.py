@@ -1,5 +1,7 @@
 
 import os
+import threading
+from contextlib import asynccontextmanager
 from functools import cache
 from typing import Literal
 
@@ -9,11 +11,11 @@ from pydantic import BaseModel, Field
 
 try:
     from backend import gemini
-    from backend.charts import build_charts, load_chart_stats
+    from backend.charts import load_or_build_charts
     from backend.explain import explain_games
     from backend.genres import build_genres, genre_games
     from backend.limits import RateLimiter, client_ip
-    from backend.natural_search import natural_search, natural_search_available
+    from backend.natural_search import natural_search, natural_search_available, warm_caches
     from backend.recommend_engine import (
         active_signals,
         df,
@@ -38,11 +40,11 @@ try:
     )
 except ImportError:
     import gemini
-    from charts import build_charts, load_chart_stats
+    from charts import load_or_build_charts
     from explain import explain_games
     from genres import build_genres, genre_games
     from limits import RateLimiter, client_ip
-    from natural_search import natural_search, natural_search_available
+    from natural_search import natural_search, natural_search_available, warm_caches
     from recommend_engine import (
         active_signals,
         df,
@@ -66,17 +68,35 @@ except ImportError:
         semantic_search as engine_semantic_search,
     )
 
-app = FastAPI(title="BoardGame Recommender API")
+
+def _warmup_runtime() -> None:
+    """서버 기동 직후 백그라운드에서 자연어 검색용 캐시와 Gemini 클라이언트를 미리 준비한다."""
+    try:
+        warm_caches()
+    except Exception:
+        pass
+    try:
+        gemini.get_client()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_warmup_runtime, name="startup-warmup", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="BoardGame Recommender API", lifespan=lifespan)
 
 # 장르별 대표 게임은 서버 시작 시 한 번만 계산
 GENRE_LIST = build_genres(df, mechanics)
 
 
-# 인기 차트는 처음 요청할 때 한 번만 계산하고 기억 (서버 시작 시간을 늘리지 않으려고)
-# 데이터가 바뀌지 않으므로 결과는 서버가 꺼질 때까지 같다
+# 인기 차트는 처음 요청할 때 한 번만 읽고 기억 (빌드 시 만든 캐시가 있으면 즉시 반환)
 @cache
 def chart_list():
-    return build_charts(df, load_chart_stats(df))
+    return load_or_build_charts(df)
 
 
 # 프론트엔드 접근 허용 주소

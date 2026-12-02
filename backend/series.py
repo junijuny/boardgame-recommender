@@ -1,12 +1,15 @@
 """Series keys: group versions, expansions and spin-offs of one game under one key."""
+import pickle
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 try:
-    from backend import profiles, recommend_engine as eng
+    from backend import features, profiles, recommend_engine as eng
 except ImportError:  # Docker image runs from backend/
+    import features
     import profiles
     import recommend_engine as eng
 
@@ -72,7 +75,36 @@ def profile_base_games(df: pd.DataFrame, game_profiles: dict[int, dict]) -> dict
     return out
 
 
-KEYS = series_keys(eng.df, MIN_REVIEWS, base_games=profile_base_games(eng.df, profiles.PROFILES))
+def load_or_compute_series_keys(
+    df: pd.DataFrame,
+    min_reviews: int = MIN_REVIEWS,
+    game_profiles: dict[int, dict] | None = None,
+    cache_path: Path = features.SERIES_CACHE_PATH,
+) -> np.ndarray:
+    """시리즈 키 캐시를 읽거나 없으면 계산해 저장한다 (서버 시작 시 정규식 반복 계산 생략)."""
+    if cache_path.exists():
+        try:
+            sources = [
+                p
+                for p in (features.CLEAN_GAMES_PATH, profiles.PROFILES_PATH, Path(__file__))
+                if p.exists()
+            ]
+            newest = max((p.stat().st_mtime for p in sources), default=0.0)
+            if cache_path.stat().st_mtime >= newest:
+                with open(cache_path, "rb") as f:
+                    cached = pickle.load(f)
+                if isinstance(cached, np.ndarray) and len(cached) == len(df):
+                    return cached
+        except Exception:
+            pass
+
+    gp = profiles.PROFILES if game_profiles is None else game_profiles
+    keys = series_keys(df, min_reviews, base_games=profile_base_games(df, gp))
+    features._atomic_pickle_dump(keys, cache_path)
+    return keys
+
+
+KEYS = load_or_compute_series_keys(eng.df, MIN_REVIEWS, profiles.PROFILES)
 
 
 def set_keys(keys: np.ndarray) -> None:

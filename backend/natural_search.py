@@ -114,8 +114,13 @@ def _read_npz(path: Path, label: str):
 
 def _place(ids: np.ndarray, stored: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """저장된 벡터를 eng.df 행 순서로 배치 -> (present, vectors)"""
+    bgg_arr = eng.df["BGGId"].to_numpy()
+    if np.array_equal(ids, bgg_arr):
+        present = np.ones(len(bgg_arr), dtype=bool)
+        vectors = stored if stored.dtype == np.float32 else stored.astype(np.float32)
+        return present, vectors
     position = pd.Series(np.arange(len(ids)), index=ids)
-    rows = position.reindex(eng.df["BGGId"].to_numpy())
+    rows = position.reindex(bgg_arr)
     present = rows.notna().to_numpy()
     vectors = np.zeros((len(eng.df), stored.shape[1]), dtype=np.float32)
     vectors[present] = stored[rows[present].astype(int).to_numpy()].astype(np.float32)
@@ -311,6 +316,25 @@ def _tag_columns(features_, names: tuple[str, ...]) -> np.ndarray:
 
 
 _text_lower: pd.Series | None = None
+_text_lower_lock = threading.Lock()
+
+
+def _get_text_lower() -> pd.Series:
+    global _text_lower
+    if _text_lower is None:
+        with _text_lower_lock:
+            if _text_lower is None:
+                _text_lower = (eng.df["Name"].fillna("") + " " + eng.df["Description"]).str.lower()
+    return _text_lower
+
+
+def warm_caches() -> None:
+    """첫 자연어 검색에서 지연이 생기지 않도록 TF-IDF와 소문자 설명글 캐시를 미리 적재한다."""
+    try:
+        eng._get_tfidf_matrix()
+    except ImportError:
+        pass
+    _get_text_lower()
 
 
 def _whole_word(text: pd.Series, word: str) -> np.ndarray:
@@ -331,10 +355,7 @@ def _metadata_text(cand_idx: np.ndarray) -> pd.Series:
 
 def keyword_matches(cand_idx: np.ndarray, keywords: tuple[str, ...]) -> tuple[np.ndarray, np.ndarray]:
     """(이름+설명 일치, 프로필 메타데이터 일치) 후보 x 키워드 bool 행렬. 모두 통단어, 대소문자 무시"""
-    global _text_lower
-    if _text_lower is None:
-        _text_lower = (eng.df["Name"].fillna("") + " " + eng.df["Description"]).str.lower()
-    text = _text_lower.iloc[cand_idx]
+    text = _get_text_lower().iloc[cand_idx]
     meta_text = _metadata_text(cand_idx)
     text_hit = np.zeros((len(cand_idx), len(keywords)), dtype=bool)
     meta_hit = np.zeros_like(text_hit)

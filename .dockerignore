@@ -9,6 +9,14 @@ tests
 
 # 대용량 원본 평점 데이터 (cf_factors.npz 생성에만 필요)
 data/user_ratings.csv
-# TF-IDF 캐시는 이미지 빌드 중에 새로 만듦
+# 오프라인 평가·문서 파일 (런타임 불필요)
+data/bgg_data_documentation.txt
+data/natural_eval_cache.json
+data/natural_eval_queries.json
+data/natural_eval_results
+# 런타임 캐시는 이미지 빌드 중에 새로 만듦
 data/tfidf_cache.joblib
+data/tfidf_cache.pkl
 data/startup_cache.pkl
+data/charts_cache.pkl
+data/series_cache.pkl

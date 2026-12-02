@@ -85,6 +85,61 @@ class StartupCacheTests(unittest.TestCase):
         self.assert_same_as_csv(result)  # 저장에 실패해도 CSV 결과는 그대로 돌려준다
         self.assertEqual(list(Path(self.tmp.name).iterdir()), [])  # 캐시도 임시 파일도 남지 않음
 
+    def test_cache_works_when_source_csvs_are_removed(self):
+        # Docker 슬림 이미지처럼 원본 CSV가 없는 환경에서도 미리 만든 캐시를 읽어야 한다
+        features.load_startup_data(self.cache)
+        missing = Path(self.tmp.name) / "missing.csv"
+        with mock.patch.object(features, "STARTUP_SOURCES", (missing, Path(features.__file__))):
+            result = features.load_startup_data(self.cache)
+        self.assert_same_as_csv(result)
+
+    def test_tfidf_cache_loads_without_sklearn_and_matches_transform(self):
+        tfidf_cache = Path(self.tmp.name) / "tfidf_cache.pkl"
+        vec1, mat1 = features.load_or_compute_tfidf(self.df, cache_path=tfidf_cache)
+        self.assertTrue(tfidf_cache.exists())
+        self.assertIsInstance(vec1, features.LiteTfidfVectorizer)
+
+        # 캐시 히트 경로에서는 sklearn을 import하지 않고도 동일한 벡터를 반환한다
+        real_import = __import__
+
+        def block_sklearn(name, *args, **kwargs):
+            if name == "sklearn" or name.startswith("sklearn."):
+                raise AssertionError("sklearn should not be imported on TF-IDF cache hit")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=block_sklearn):
+            vec2, mat2 = features.load_or_compute_tfidf(self.df, cache_path=tfidf_cache)
+
+        self.assertEqual((mat1 != mat2).nnz, 0)
+        q1 = vec1.transform(["zombies animals"]).toarray()
+        q2 = vec2.transform(["zombies animals"]).toarray()
+        self.assertTrue((q1 == q2).all())
+        self.assertGreater(float(q2.sum()), 0.0)
+
+    def test_charts_cache_roundtrip_without_raw_csv(self):
+        from backend import charts
+
+        charts_cache = Path(self.tmp.name) / "charts_cache.pkl"
+        built = charts.load_or_build_charts(self.df, cache_path=charts_cache)
+        self.assertTrue(charts_cache.exists())
+
+        missing_raw = Path(self.tmp.name) / "missing_games.csv"
+        loaded = charts.load_or_build_charts(self.df, cache_path=charts_cache, raw_path=missing_raw)
+        self.assertEqual(loaded, built)
+
+    def test_series_cache_roundtrip(self):
+        from backend import profiles, series
+
+        series_cache = Path(self.tmp.name) / "series_cache.pkl"
+        keys1 = series.load_or_compute_series_keys(
+            self.df, series.MIN_REVIEWS, profiles.PROFILES, cache_path=series_cache
+        )
+        self.assertTrue(series_cache.exists())
+        keys2 = series.load_or_compute_series_keys(
+            self.df, series.MIN_REVIEWS, profiles.PROFILES, cache_path=series_cache
+        )
+        self.assertEqual(list(keys1), list(keys2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ Thinking: ThinkingLevel.MINIMAL is accepted; thinking_budget=0 is rejected.
 
 import json
 import os
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -625,6 +626,7 @@ def _profile_from_dict(r: dict) -> GameProfile | None:
 
 _UNSET = object()
 _client = _UNSET
+_client_lock = threading.Lock()
 
 budget = limits.DailyBudget(int(os.environ.get("GEMINI_DAILY_CALL_LIMIT", "2000")))
 
@@ -632,14 +634,17 @@ budget = limits.DailyBudget(int(os.environ.get("GEMINI_DAILY_CALL_LIMIT", "2000"
 def get_client() -> GeminiClient | None:
     global _client
     if _client is _UNSET:
-        key = os.environ.get("GEMINI_API_KEY", "").strip()
-        _client = GoogleGeminiClient(key) if key else None
+        with _client_lock:
+            if _client is _UNSET:
+                key = os.environ.get("GEMINI_API_KEY", "").strip()
+                _client = GoogleGeminiClient(key) if key else None
     return _client
 
 
 def set_client(client: GeminiClient | None) -> None:
     global _client
-    _client = client
+    with _client_lock:
+        _client = client
 
 
 def charge(n: int = 1) -> None:

@@ -17,10 +17,10 @@ flowchart LR
 ```
 
 > [!NOTE]
-> - 서버 메모리 사용량은 약 250MB(CSV 로드 피크 여유분 포함 `1Gi` 설정)이며, `embeddings.npz`가 있으면 TF-IDF 캐시를 건너뛰어 기동 시간을 단축합니다.
+> - 서버 메모리 사용량은 약 250MB(여유분 포함 `1Gi` 설정)입니다.
 > - 이전 방식의 e5 시맨틱 검색(`sentence-transformers`)은 설치하지 않으므로 `/games/semantic-search` 만 꺼지고, 화면의 모든 기능은 정상 동작합니다. 화면의 자연어 검색은 Gemini API를 씁니다.
 > - 추천·자연어 검색에 쓰는 `data/` 산출물(`embeddings.npz`, `cf_factors.npz`, `gemini_embeddings.npz`, `game_profiles.json`, `profile_embeddings.npz`)은 git에 포함되어 이미지에 그대로 들어갑니다. 다시 만들었다면 함께 커밋해야 배포에 반영됩니다.
-> - 이미지를 빌드할 때 TF-IDF 캐시를 미리 만들어 두어, 자연어 검색의 첫 질의가 TF-IDF를 새로 학습하지 않습니다.
+> - 이미지를 빌드할 때 시작·TF-IDF·인기 차트·시리즈 캐시(`*_cache.pkl`)를 미리 만들고 원본 CSV 4개(약 72MB)는 최종 이미지에서 제거합니다. 특히 TF-IDF 캐시는 런타임에 `scikit-learn`을 import하지 않는 경량 변환기(`LiteTfidfVectorizer`)로 로드되므로 `By description` 첫 검색 지연이 크게 줄어듭니다.
 
 ---
 
@@ -29,12 +29,13 @@ flowchart LR
 [`.github/workflows/deploy-backend.yml`](../.github/workflows/deploy-backend.yml) 이 `main` 브랜치 push 시 Docker 이미지를 빌드해 Artifact Registry에 올리고 Cloud Run(`asia-northeast3`)에 배포합니다.
 
 ### 사전 GCP 설정 요약
-1. **API 활성화**: Cloud Run Admin API, Artifact Registry API, Cloud Build API, IAM Service Account Credentials API
+1. **API 활성화**: Cloud Run Admin API, Artifact Registry API, Cloud Build API, IAM Service Account Credentials API, Cloud Scheduler API(주기적 워밍업용)
 2. **Artifact Registry**: `asia-northeast3` 리전에 Docker 저장소(`boardgame-api`) 생성 + 최신 이미지 2~3개만 남기는 정리 정책 권장
 3. **서비스 계정**: `boardgame-github-deployer` 에 아래 역할 부여
    - `Cloud Run 관리자` (`roles/run.admin`)
    - `Artifact Registry 작성자` (`roles/artifactregistry.writer`)
    - `서비스 계정 사용자` (`roles/iam.serviceAccountUser`)
+   - `Cloud Scheduler 관리자` (`roles/cloudscheduler.admin`) — 배포 워크플로가 워밍업 스케줄러(`boardgame-recommender-warmup`)를 자동 생성·갱신할 때 사용 (미부여 상태에서도 배포 자체는 성공)
 4. **Workload Identity Federation (OIDC)**: 키 파일 대신 GitHub OIDC 토큰으로 인증
    - Pool(`github-pool`)과 OIDC Provider(`github-provider`, 발급자 `https://token.actions.githubusercontent.com`) 생성
    - 속성 매핑: `google.subject=assertion.sub`, `attribute.repository=assertion.repository`
@@ -106,7 +107,10 @@ curl.exe -s -i -H "Origin: https://boardgame-recommender-nine.vercel.app" https:
 
 **Q. 한동안 안 쓰다가 접속하면 첫 요청이 조금 느려요.**
 - `min-instances=0` 설정에서는 일정 시간 요청이 없으면 컨테이너가 내려가고, 다음 요청 시 다시 시작됩니다.
-- Startup CPU Boost(`--cpu-boost`), TF-IDF 지연 로딩, 시작 화면 진입 시 백엔드 워밍업(`warmupServer()`)을 적용해 두어 체감 지연을 최소화했습니다.
+- 콜드스타트와 `By description` 첫 검색 지연을 줄이기 위해 아래 최적화가 적용되어 있습니다.
+  - **인프라·Cloud Scheduler 워밍업**: Startup CPU Boost(`--cpu-boost`) + [`.github/workflows/deploy-backend.yml`](../.github/workflows/deploy-backend.yml)이 GCP Cloud Scheduler 작업(`boardgame-recommender-warmup`, 월 3개 무료 티어 내)을 한국시간 **09:00~23:50 사이 10분마다** `GET /`을 호출하도록 자동 동기화합니다. (최초 1회 GCP에서 **Cloud Scheduler API 활성화** 및 `boardgame-github-deployer` 서비스 계정에 `roles/cloudscheduler.admin` 역할 부여 필요. 직접 CLI로 만들려면 `gcloud scheduler jobs create http boardgame-recommender-warmup --location asia-northeast3 --schedule "*/10 9-23 * * *" --time-zone "Asia/Seoul" --uri "https://<서비스주소>.run.app/" --http-method GET --attempt-deadline 60s`)
+  - **프론트엔드 선제 워밍업**: 어느 화면으로 접속하든 [`App.tsx`](../frontend/src/App.tsx) 마운트 시 `GET /`(`useServerInfo()`)를 바로 호출해 검색어를 입력하는 동안 백엔드를 미리 깨웁니다.
+  - **백엔드 기동·첫 검색 최적화**: Docker 빌드 시 시작·TF-IDF·차트·시리즈 캐시를 미리 생성하고 원본 CSV를 제거하며, 서버 기동 직후 백그라운드(`lifespan`)에서 `scikit-learn` 없이 TF-IDF 캐시와 `google.genai` 클라이언트를 선제 적재합니다.
 
 **Q. 화면에서 검색이 안 돼요.**
 - F12 → Console 에 `blocked by CORS policy` 가 있으면 `ALLOWED_ORIGINS` 가 Vercel 주소와 정확히 같은지 확인합니다.

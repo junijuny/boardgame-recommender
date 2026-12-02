@@ -1,6 +1,6 @@
 # 백엔드(FastAPI) 배포용 이미지 — Google Cloud Run(Docker) 기준
 # 배포 방법: docs/deploy.md
-FROM python:3.12-slim
+FROM python:3.12-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
@@ -20,14 +20,32 @@ RUN uv sync --frozen --no-dev
 COPY backend ./backend
 COPY data ./data
 
-# TF-IDF 캐시를 이미지 빌드 때 항상 미리 생성 (.dockerignore 가 로컬 캐시를 빼므로 여기서 새로 만들어 이미지에 남는다)
-# 자연어 검색의 단어 일치(terms)가 첫 질의에서 TF-IDF 를 새로 학습하지 않게 한다
-RUN cd backend && python -c "import features; features.load_or_compute_tfidf(features.load_games())"
-# 게임 표·메커니즘·테마 시작 캐시도 미리 생성 → 서버가 켜질 때 CSV를 다시 읽지 않아 콜드스타트가 줄어든다
-RUN cd backend && python -c "import features; features.load_startup_data()"
+# 이미지 빌드 시 시작·TF-IDF·차트·시리즈 캐시를 모두 미리 생성하고, 런타임에 불필요한 원본 CSV(약 72MB)는 제거한다.
+# - TF-IDF 캐시(tfidf_cache.pkl)는 scikit-learn import 없이 로드되므로 첫 자연어 검색 지연이 사라진다.
+# - 원본 CSV를 최종 이미지에서 빼서 컨테이너 크기와 콜드스타트 로드 시간을 줄인다.
+RUN cd backend && python -c "\
+import charts, features; \
+df, _, _ = features.load_startup_data(); \
+features.load_or_compute_tfidf(df); \
+charts.load_or_build_charts(df); \
+import series; \
+missing = [p for p in (features.STARTUP_CACHE_PATH, features.TFIDF_CACHE_PATH, features.CHARTS_CACHE_PATH, features.SERIES_CACHE_PATH) if not p.exists()]; \
+assert not missing, f'Missing caches: {missing}'" && \
+    rm -f /app/data/clean_games.csv /app/data/games.csv /app/data/mechanics.csv /app/data/themes.csv
 
-# root 가 아닌 일반 사용자로 실행
-RUN useradd -m -u 1000 user && chown -R user /app
+# 최종 런타임 이미지 (uv 바이너리와 원본 CSV 레이어를 남기지 않는다)
+FROM python:3.12-slim
+
+ENV PATH="/app/.venv/bin:$PATH"
+
+WORKDIR /app
+
+RUN useradd -m -u 1000 user
+
+COPY --from=builder --chown=user:user /app/.venv /app/.venv
+COPY --from=builder --chown=user:user /app/backend /app/backend
+COPY --from=builder --chown=user:user /app/data /app/data
+
 USER user
 
 WORKDIR /app/backend

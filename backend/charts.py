@@ -16,16 +16,17 @@ backend/charts.py
 처음 차트를 요청할 때 한 번만 읽고 결과를 기억해 둔다 (main.py).
 """
 
+import pickle
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 try:
-    from backend.features import RAW_GAMES_PATH
+    from backend.features import CHARTS_CACHE_PATH, RAW_GAMES_PATH, _atomic_pickle_dump
     from backend.genres import GENRE_GAME_COLUMNS
 except ImportError:
-    from features import RAW_GAMES_PATH
+    from features import CHARTS_CACHE_PATH, RAW_GAMES_PATH, _atomic_pickle_dump
     from genres import GENRE_GAME_COLUMNS
 
 # 화면에 보여줄 순서대로 정리한 차트 목록 (화면이 영어라 label, description도 영어)
@@ -86,3 +87,33 @@ def chart_games(
 def build_charts(df: pd.DataFrame, stats: pd.DataFrame, limit: int = 10) -> list[dict[str, Any]]:
     """차트 4개와 차트마다 게임 limit 개를 담아 반환"""
     return [{**chart, "games": chart_games(df, stats, chart["key"], limit=limit)} for chart in CHARTS]
+
+
+CHART_CACHE_SOURCES = (RAW_GAMES_PATH, Path(__file__))
+
+
+def load_or_build_charts(
+    df: pd.DataFrame,
+    cache_path: Path = CHARTS_CACHE_PATH,
+    raw_path: Path = RAW_GAMES_PATH,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """미리 계산한 인기 차트 캐시를 읽거나, 없으면 games.csv에서 만들어 저장한다.
+
+    Docker 슬림 이미지처럼 원본 games.csv가 없는 환경에서는 빌드 시 만든 캐시를 그대로 사용한다.
+    """
+    if cache_path.exists():
+        try:
+            sources = [p for p in (raw_path, Path(__file__)) if p.exists()]
+            newest = max((p.stat().st_mtime for p in sources), default=0.0)
+            if cache_path.stat().st_mtime >= newest:
+                with open(cache_path, "rb") as f:
+                    cached = pickle.load(f)
+                if isinstance(cached, list) and [c.get("key") for c in cached] == CHART_KEYS:
+                    return cached
+        except Exception:
+            pass
+
+    charts = build_charts(df, load_chart_stats(df, path=raw_path), limit=limit)
+    _atomic_pickle_dump(charts, cache_path)
+    return charts

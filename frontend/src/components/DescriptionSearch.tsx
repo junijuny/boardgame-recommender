@@ -11,7 +11,7 @@ import { useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import { ResultList, ResultSkeleton } from "./ResultList";
 import { PlayerPicker, TimeSlotPicker } from "./ChoicePickers";
-import { ErrorNotice, ServerWakeNotice } from "./LoadingParts";
+import { ErrorNotice, LoadingNotice, ServerWakeNotice } from "./LoadingParts";
 import { NoMatchNotice } from "./SearchNotice";
 import WebResultBox from "./WebResultBox";
 import { errorResponse } from "../api";
@@ -36,9 +36,14 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
 
   const search = useNaturalSearch();
   const loading = search.isPending;
-  const slow = useIsSlow(loading);
+  const serverInfo = useServerInfo();
+  const serverWaking = serverInfo.isPending;
+  // 자연어 검색은 서버가 깨어 있어도 Gemini 분석·재정렬에 몇 초가 걸리므로,
+  // 3초 뒤에는 분석 중 안내를, 12초 이상 길어질 때만 서버 기동 가능성을 함께 알린다.
+  const slow = useIsSlow(loading, 3000);
+  const verySlow = useIsSlow(loading, 12000);
   // 한 문장 추천 이유: 서버가 켜 둔 경우에만, 검색이 성공한 뒤에 요청한다.
-  const explanationsOn = useServerInfo().data?.explanations === true;
+  const explanationsOn = serverInfo.data?.explanations === true;
   const results = search.data?.games;
   const explanations = useExplanations(
     explanationsOn && results && results.length > 0 && search.variables
@@ -168,7 +173,20 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
 
         {/* 안내 줄: 보여 줄 안내가 없으면 비어 있어서 empty:hidden으로 숨는다 */}
         <div className={resultNotices}>
-          {slow && <ServerWakeNotice />}
+          {slow &&
+            (serverWaking ? (
+              <ServerWakeNotice />
+            ) : verySlow ? (
+              <LoadingNotice
+                title="Taking a little longer"
+                description="The server may be waking up after a quiet period, or checking extra matches."
+              />
+            ) : (
+              <LoadingNotice
+                title="Analyzing your description"
+                description="Matching games and ranking the best fits. This usually takes a few seconds."
+              />
+            ))}
           {search.isError && (
             <DescriptionError
               error={search.error}

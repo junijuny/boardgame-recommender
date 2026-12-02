@@ -29,6 +29,7 @@
 import { useEffect, useState } from "react";
 import Footer from "./components/Footer";
 import Header from "./components/Header";
+import { useServerInfo } from "./queries";
 import ChartScreen from "./screens/ChartScreen";
 import GenreScreen from "./screens/GenreScreen";
 import RecommendScreen from "./screens/RecommendScreen";
@@ -55,6 +56,10 @@ function screenFromPath(pathname: string): Screen {
 // (컴포넌트 = 화면 조각을 만드는 함수. 이름은 대문자로 시작해야 함)
 // ---------------------------------------------------------------------
 export default function App() {
+  // 어느 화면으로 들어오든 앱이 열리자마자 백엔드(GET /)를 선제 호출해
+  // Cloud Run 콜드스타트와 Gemini 클라이언트 초기화를 사용자가 검색하기 전에 끝내 둔다.
+  useServerInfo();
+
   // 지금 보여줄 화면 (처음엔 주소를 보고 정한다. 예: /genres 로 들어오면 장르 화면)
   const [screen, setScreen] = useState<Screen>(() => screenFromPath(window.location.pathname));
   // 추천 화면에 처음부터 선택해 둘 게임 { BGGId, Name, ... } (없으면 null)

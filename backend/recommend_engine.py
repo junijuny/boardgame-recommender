@@ -15,6 +15,7 @@ backend/recommend_engine.py
 """
 
 import re
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -100,10 +101,15 @@ def _sparse_cosine(matrix, target_idx: int, cand_idx: np.ndarray) -> np.ndarray:
     return np.asarray(matrix[cand_idx] @ matrix[target_idx].T.toarray()).ravel()
 
 
+_tfidf_lock = threading.Lock()
+
+
 def _get_tfidf_matrix():
     global tfidf, tfidf_matrix
     if tfidf_matrix is None:
-        tfidf, tfidf_matrix = features.load_or_compute_tfidf(df)
+        with _tfidf_lock:
+            if tfidf_matrix is None:
+                tfidf, tfidf_matrix = features.load_or_compute_tfidf(df)
     return tfidf_matrix
 
 

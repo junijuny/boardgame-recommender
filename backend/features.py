@@ -15,8 +15,10 @@ backend/features.py
 """
 
 import ast
+import math
 import os
 import pickle
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,8 +35,10 @@ MECHANICS_PATH = DATA_DIR / "mechanics.csv"
 THEMES_PATH = DATA_DIR / "themes.csv"
 USER_RATINGS_PATH = DATA_DIR / "user_ratings.csv"
 
-TFIDF_CACHE_PATH = DATA_DIR / "tfidf_cache.joblib"
+TFIDF_CACHE_PATH = DATA_DIR / "tfidf_cache.pkl"
 STARTUP_CACHE_PATH = DATA_DIR / "startup_cache.pkl"
+CHARTS_CACHE_PATH = DATA_DIR / "charts_cache.pkl"
+SERIES_CACHE_PATH = DATA_DIR / "series_cache.pkl"
 EMBEDDINGS_PATH = DATA_DIR / "embeddings.npz"
 GEMINI_EMBEDDINGS_PATH = DATA_DIR / "gemini_embeddings.npz"
 PROFILE_EMBEDDINGS_PATH = DATA_DIR / "profile_embeddings.npz"
@@ -126,28 +130,85 @@ def build_category_matrix(df: pd.DataFrame) -> np.ndarray:
     return np.divide(arr, norms, out=np.zeros_like(arr), where=norms > 0)
 
 
-def load_or_compute_tfidf(df: pd.DataFrame):
-    """설명글 TF-IDF 행렬 (디스크 캐시가 CSV보다 최신이면 재사용)"""
-    import joblib
-    from sklearn.feature_extraction.text import TfidfVectorizer
+_TFIDF_TOKEN_RE = re.compile(r"(?u)\b\w\w+\b")
 
-    if TFIDF_CACHE_PATH.exists():
+
+@dataclass
+class LiteTfidfVectorizer:
+    """scikit-learn import 없이 쿼리를 TF-IDF 희소 벡터로 변환 (TfidfVectorizer.transform 호환)."""
+
+    vocabulary_: dict[str, int]
+    idf_: np.ndarray
+
+    def transform(self, raw_documents) -> sparse.csr_matrix:
+        rows: list[int] = []
+        cols: list[int] = []
+        vals: list[float] = []
+        n_features = len(self.idf_)
+        for row_idx, doc in enumerate(raw_documents):
+            counts: dict[int, int] = {}
+            for tok in _TFIDF_TOKEN_RE.findall(str(doc).lower()):
+                col = self.vocabulary_.get(tok)
+                if col is not None:
+                    counts[col] = counts.get(col, 0) + 1
+            if not counts:
+                continue
+            norm_sq = 0.0
+            weighted: list[tuple[int, float]] = []
+            for col, tf in counts.items():
+                w = float(tf) * float(self.idf_[col])
+                weighted.append((col, w))
+                norm_sq += w * w
+            inv_norm = 1.0 / math.sqrt(norm_sq) if norm_sq > 0 else 0.0
+            for col, w in weighted:
+                rows.append(row_idx)
+                cols.append(col)
+                vals.append(w * inv_norm)
+        return sparse.csr_matrix(
+            (np.asarray(vals, dtype=np.float32), (rows, cols)),
+            shape=(len(raw_documents), n_features),
+        )
+
+
+def _atomic_pickle_dump(data, path: Path) -> None:
+    """임시 파일에 먼저 쓴 뒤 교체해 깨진 캐시가 남지 않게 저장한다."""
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_path, "wb") as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, path)
+    except Exception:
         try:
-            if TFIDF_CACHE_PATH.stat().st_mtime >= CLEAN_GAMES_PATH.stat().st_mtime:
-                cached = joblib.load(TFIDF_CACHE_PATH)
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def load_or_compute_tfidf(df: pd.DataFrame, cache_path: Path = TFIDF_CACHE_PATH):
+    """설명글 TF-IDF 행렬 (디스크 캐시가 최신이면 scikit-learn import 없이 즉시 로드)"""
+    if cache_path.exists():
+        try:
+            source_mtime = CLEAN_GAMES_PATH.stat().st_mtime if CLEAN_GAMES_PATH.exists() else 0.0
+            if cache_path.stat().st_mtime >= source_mtime:
+                with open(cache_path, "rb") as f:
+                    cached = pickle.load(f)
                 matrix = cached["tfidf_matrix"]
                 if matrix.shape[0] == len(df):
-                    return cached["tfidf"], matrix
+                    return (
+                        LiteTfidfVectorizer(vocabulary_=cached["vocabulary"], idf_=cached["idf"]),
+                        matrix,
+                    )
         except Exception:
             pass
 
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
     vectorizer = TfidfVectorizer(stop_words="english", max_features=3000)
-    matrix = vectorizer.fit_transform(df["Description"])
-    try:
-        joblib.dump({"tfidf": vectorizer, "tfidf_matrix": matrix}, TFIDF_CACHE_PATH)
-    except Exception:
-        pass
-    return vectorizer, matrix
+    matrix = vectorizer.fit_transform(df["Description"]).astype(np.float32)
+    vocab = dict(vectorizer.vocabulary_)
+    idf = np.asarray(vectorizer.idf_, dtype=np.float32)
+    _atomic_pickle_dump({"vocabulary": vocab, "idf": idf, "tfidf_matrix": matrix}, cache_path)
+    return LiteTfidfVectorizer(vocabulary_=vocab, idf_=idf), matrix
 
 
 # 시작 캐시를 만들 때 쓰는 원본 파일 (이 중 하나라도 캐시보다 새로우면 캐시를 다시 만든다)
@@ -160,11 +221,13 @@ def load_startup_data(cache_path: Path = STARTUP_CACHE_PATH):
 
     CSV 4개를 읽고 가공하는 데 약 0.9초가 걸려서(로컬 기준), 결과를 pickle 파일로 저장해 두고
     다음부터는 그 파일만 읽는다(약 0.03초). 캐시가 원본 CSV나 이 코드보다 오래됐거나 깨졌으면 새로 만든다.
+    Docker 슬림 이미지처럼 원본 CSV가 없는 환경에서는 미리 만든 캐시를 그대로 사용한다.
     pickle 은 열기만 해도 안의 코드가 실행될 수 있으므로, 이 함수가 만든 캐시 파일만 이 경로에 두어야 한다.
     """
     if cache_path.exists():
         try:
-            newest_source = max(p.stat().st_mtime for p in STARTUP_SOURCES)
+            existing_sources = [p for p in STARTUP_SOURCES if p.exists()]
+            newest_source = max((p.stat().st_mtime for p in existing_sources), default=0.0)
             if cache_path.stat().st_mtime >= newest_source:
                 with open(cache_path, "rb") as f:
                     cached = pickle.load(f)
@@ -175,21 +238,8 @@ def load_startup_data(cache_path: Path = STARTUP_CACHE_PATH):
     df = load_games()
     mechanics = load_binary_features(MECHANICS_PATH, df["BGGId"])
     themes = load_binary_features(THEMES_PATH, df["BGGId"])
-    # 임시 파일에 다 쓴 뒤 바꿔치기 (쓰다가 멈춰도 깨진 캐시가 남지 않게)
-    # 이름에 프로세스 번호를 넣어 여러 워커가 동시에 만들어도 서로의 임시 파일을 덮어쓰지 않게 함
-    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
-    try:
-        # 클래스 대신 값(dict)만 저장 (features / backend.features 어느 이름으로 불러와도 읽히게)
-        data = {"df": df, "mechanics": vars(mechanics), "themes": vars(themes)}
-        with open(tmp_path, "wb") as f:
-            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp_path, cache_path)
-    except Exception:
-        # 저장에 실패해도 서버는 그대로 동작. 쓰다 만 임시 파일은 지운다
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    # 클래스 대신 값(dict)만 저장 (features / backend.features 어느 이름으로 불러와도 읽히게)
+    _atomic_pickle_dump({"df": df, "mechanics": vars(mechanics), "themes": vars(themes)}, cache_path)
     return df, mechanics, themes
 
 
@@ -208,16 +258,25 @@ class Embeddings:
 def load_embeddings(bgg_ids: pd.Series, path: Path = EMBEDDINGS_PATH) -> Embeddings | None:
     if not path.exists():
         return None
-    data = np.load(path, allow_pickle=False)
-    position = pd.Series(np.arange(len(data["ids"])), index=data["ids"])
-    rows = position.reindex(bgg_ids.to_numpy())
-    present = rows.notna().to_numpy()
-    vectors = np.zeros((len(bgg_ids), data["vectors"].shape[1]), dtype=np.float32)
-    vectors[present] = data["vectors"][rows[present].astype(int).to_numpy()]
+    bgg_arr = bgg_ids.to_numpy()
+    with np.load(path, allow_pickle=False) as data:
+        ids = data["ids"]
+        raw_vectors = data["vectors"]
+        baseline = float(data["baseline"])
+        model_name = str(data["model_name"])
+    if np.array_equal(ids, bgg_arr):
+        vectors = raw_vectors if raw_vectors.dtype == np.float32 else raw_vectors.astype(np.float32)
+        present = np.ones(len(bgg_arr), dtype=bool)
+    else:
+        position = pd.Series(np.arange(len(ids)), index=ids)
+        rows = position.reindex(bgg_arr)
+        present = rows.notna().to_numpy()
+        vectors = np.zeros((len(bgg_arr), raw_vectors.shape[1]), dtype=np.float32)
+        vectors[present] = raw_vectors[rows[present].astype(int).to_numpy()]
     return Embeddings(
         vectors=vectors,
-        baseline=float(data["baseline"]),
-        model_name=str(data["model_name"]),
+        baseline=baseline,
+        model_name=model_name,
         present=present,
     )
 
@@ -235,15 +294,22 @@ CF_FULL_CONFIDENCE_RATINGS = 200
 def load_cf(bgg_ids: pd.Series, path: Path = CF_PATH) -> CollaborativeFactors | None:
     if not path.exists():
         return None
-    data = np.load(path, allow_pickle=False)
-    position = pd.Series(np.arange(len(data["ids"])), index=data["ids"])
-    rows = position.reindex(bgg_ids.to_numpy())
-    present = rows.notna().to_numpy()
-    picked = rows[present].astype(int).to_numpy()
-
-    factors = np.zeros((len(bgg_ids), data["factors"].shape[1]), dtype=np.float32)
-    factors[present] = data["factors"][picked]
-    counts = np.zeros(len(bgg_ids), dtype=np.float32)
-    counts[present] = data["counts"][picked]
+    bgg_arr = bgg_ids.to_numpy()
+    with np.load(path, allow_pickle=False) as data:
+        ids = data["ids"]
+        raw_factors = data["factors"]
+        raw_counts = data["counts"]
+    if np.array_equal(ids, bgg_arr):
+        factors = raw_factors if raw_factors.dtype == np.float32 else raw_factors.astype(np.float32)
+        counts = raw_counts.astype(np.float32, copy=False)
+    else:
+        position = pd.Series(np.arange(len(ids)), index=ids)
+        rows = position.reindex(bgg_arr)
+        present = rows.notna().to_numpy()
+        picked = rows[present].astype(int).to_numpy()
+        factors = np.zeros((len(bgg_arr), raw_factors.shape[1]), dtype=np.float32)
+        factors[present] = raw_factors[picked]
+        counts = np.zeros(len(bgg_arr), dtype=np.float32)
+        counts[present] = raw_counts[picked]
     confidence = np.clip(counts / CF_FULL_CONFIDENCE_RATINGS, 0.0, 1.0)
     return CollaborativeFactors(factors=factors, confidence=confidence)
