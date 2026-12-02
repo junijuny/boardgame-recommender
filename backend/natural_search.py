@@ -44,15 +44,16 @@ MAX_WORDS = 3
 MAX_AVOID = 5
 MAX_WORD_CHARS = 40
 AGE_RANGE = (2.0, 18.0)
+YEAR_RANGE = (-4000, 2100)
 _HANGUL = re.compile("[ㄱ-ㆎ가-힣]")
 CACHE_SIZE = 256
 # 프로필 임베딩이 있는 게임의 유사도 = (1-w)*원문 코사인 + w*프로필 코사인 (0 = 원문만, 1 = 프로필만)
 PROFILE_VECTOR_WEIGHT = 0.5
 PROFILE_DOC_VERSION = 1
 # 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
-SHORTLIST_SIZE = 35
+SHORTLIST_SIZE = 25
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
-RERANK_WALL_SECONDS = 18
+RERANK_WALL_SECONDS = 12
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
 WEB_WALL_SECONDS = gemini.WEB_TIMEOUT_SECONDS
 # 웹 근거 id 가 이 개수 이상 필터를 통과하면 필수 조건, 미만이면 태그 하나로 쓴다
@@ -237,9 +238,15 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
     if low is not None and high is not None and low > high:
         low, high = high, low
 
+    y_min, y_max = intent.year_min, intent.year_max
+    y_min = None if y_min is None else min(max(int(y_min), YEAR_RANGE[0]), YEAR_RANGE[1])
+    y_max = None if y_max is None else min(max(int(y_max), YEAR_RANGE[0]), YEAR_RANGE[1])
+    if y_min is not None and y_max is not None and y_min > y_max:
+        y_min, y_max = y_max, y_min
+
     sort = intent.sort if intent.sort in gemini.SORT_OPTIONS else "relevance"
     search_text = (intent.search_text or "").strip()
-    # 순위 질의("가장 유명한 게임")는 장르 묘사가 없을 수 있다 → 빈 문장이면 임베딩 없이 정렬만 한다
+    # 순위 질의("가장 유명한 게임", "2000년 이전 명작")는 장르 묘사가 없을 수 있다 → 빈 문장이면 임베딩 없이 정렬만 한다
     if not search_text and sort == "relevance":
         search_text = raw_query
 
@@ -261,6 +268,8 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
         web_query=_clean_web_query(intent.web_query),
         exact_players=bool(intent.exact_players),
         avoid=_clean_words(intent.avoid, limit=MAX_AVOID),
+        year_min=y_min,
+        year_max=y_max,
     )
 
 
@@ -472,6 +481,14 @@ def natural_search(
     if intent.age_max is not None:
         age = df["ComAgeRec"].to_numpy(dtype=float)
         mask &= ~(age > 0) | (age <= intent.age_max + AGE_MARGIN)
+    if intent.year_min is not None or intent.year_max is not None:
+        # BGG 데이터에서 YearPublished == 0 은 출시 연도 미상이므로 연도 조건이 있으면 제외한다
+        year = df["YearPublished"].to_numpy(dtype=int)
+        mask &= year != 0
+        if intent.year_min is not None:
+            mask &= year >= intent.year_min
+        if intent.year_max is not None:
+            mask &= year <= intent.year_max
     for feats, names in ((eng.mechanics, intent.exclude_mechanics), (eng.themes, intent.exclude_themes)):
         if names:
             hit = feats.binary[:, _tag_columns(feats, names)].sum(axis=1)
@@ -646,6 +663,7 @@ def natural_search(
         result = _get_rerank(
             query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
             web_ids=web_ids, use_cache=not use_web, min_time=min_time,
+            fast=_use_fast_rerank(intent),
         )
         if result is None:  # 재정렬 실패 -> 기존 순서
             picked = ordered[eng.diversify(cand_idx[ordered], score[ordered], top_n)]
@@ -697,9 +715,17 @@ def _web_lookup(query: str):
     return _collect_web_lookup(future, time.monotonic() + WEB_WALL_SECONDS)
 
 
+def _use_fast_rerank(intent: gemini.QueryIntent) -> bool:
+    """구체적 메커니즘·테마·고유명사 키워드가 있고 자유 형식 제외(avoid)가 없는 질의는 경량 모델로 빠르게 재순위한다.
+    추상적 대상·분위기(audience/mood) 질의는 풀 Flash 모델을 유지해 정밀도를 지킨다."""
+    has_concrete = bool(intent.include_mechanics or intent.include_themes or intent.keywords)
+    return has_concrete and not intent.avoid
+
+
 def _get_rerank(
     query: str, players: int, max_time: int | None, rows: np.ndarray, refresh: bool,
     web_ids: frozenset[int] = frozenset(), use_cache: bool = True, min_time: int = 0,
+    fast: bool = False,
 ):
     """캐시된 재정렬 결과 또는 새 호출. 실패·시간 초과면 None (캐시하지 않는다).
     첫 페이지(exclude_ids 없음)만 저장하고, 새로고침은 저장된 결과를 재사용한다.
@@ -713,6 +739,8 @@ def _get_rerank(
     kwargs: dict = {"players": players, "max_time": max_time, "min_time": min_time}
     if web_ids:
         kwargs["web_ids"] = web_ids
+    if fast:
+        kwargs["fast"] = True
     future = _rerank_pool.submit(rerank.rerank, query, [int(r) for r in rows], **kwargs)
     try:
         result = future.result(timeout=RERANK_WALL_SECONDS)

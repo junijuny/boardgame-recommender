@@ -89,16 +89,19 @@ def rerank(
     players: int | None = None,
     max_time: int | None = None,
     min_time: int | None = None,
+    fast: bool = False,
 ) -> gemini.RerankResult:
     client = gemini.get_client()
     if client is None:
         raise gemini.GeminiError("Gemini client is not configured")
     gemini.charge()
     games = [rerank_facts(i, web_ids) for i in cand_rows]
+    kwargs: dict = {}
     if players is not None or max_time is not None or min_time is not None:
-        raw = client.rerank(query, games, players=players, max_time=max_time, min_time=min_time)
-    else:
-        raw = client.rerank(query, games)
+        kwargs.update(players=players, max_time=max_time, min_time=min_time)
+    if fast:
+        kwargs["fast"] = True
+    raw = client.rerank(query, games, **kwargs)
     allowed = {g["bgg_id"] for g in games}
     ids = [i for i in dict.fromkeys(raw.ranked_ids) if i in allowed]
     return gemini.RerankResult(

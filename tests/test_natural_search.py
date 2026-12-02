@@ -1046,5 +1046,68 @@ class WebSearchNaturalTest(unittest.TestCase):
         self.assertEqual(len(r.games), 5)
 
 
+class YearFilterAndRoutingTest(unittest.TestCase):
+    """출시 연도 필터(year_min/year_max)와 스마트 재순위 라우팅 검증."""
+
+    def setUp(self):
+        self._client = gemini._client
+        self._index = ns._index
+        ns.clear_caches()
+        e0 = np.zeros(8, dtype=np.float32)
+        e0[0] = 1.0
+        self.fake = FakeGeminiClient(query_vector=e0)
+        set_client(self.fake)
+        ns.set_index(make_index(idx_of("Pandemic")))
+
+    def tearDown(self):
+        gemini._client = self._client
+        ns._index = self._index
+        ns.clear_caches()
+
+    def test_sanitize_year_bounds_clamps_and_swaps(self):
+        swapped = ns.sanitize_intent(QueryIntent("q", year_min=2010, year_max=1999), "q")
+        self.assertEqual((swapped.year_min, swapped.year_max), (1999, 2010))
+        clamped = ns.sanitize_intent(QueryIntent("q", year_min=-9999, year_max=9999), "q")
+        self.assertEqual((clamped.year_min, clamped.year_max), ns.YEAR_RANGE)
+
+    def test_year_max_filters_pre_2000_classics_and_excludes_unknown_year(self):
+        self.fake.intent = QueryIntent("", sort="rating", year_max=1999)
+        games = natural_search("2000년 이전 명작", 4, 120)
+        self.assertEqual(len(games), 5)
+        for g in games:
+            self.assertNotEqual(g["YearPublished"], 0)
+            self.assertLessEqual(g["YearPublished"], 1999)
+
+    def test_year_min_and_decade_bounds_are_enforced(self):
+        self.fake.intent = QueryIntent("", sort="rating", year_min=2015)
+        recent = natural_search("2015년 이후 명작", 4, 120)
+        self.assertEqual(len(recent), 5)
+        self.assertTrue(all(g["YearPublished"] >= 2015 for g in recent))
+
+        ns.clear_caches()
+        self.fake.intent = QueryIntent("", sort="popularity", year_min=1990, year_max=1999)
+        nineties = natural_search("90년대 인기 게임", 4, 120)
+        self.assertEqual(len(nineties), 5)
+        self.assertTrue(all(1990 <= g["YearPublished"] <= 1999 for g in nineties))
+
+    def test_smart_rerank_routing_uses_fast_model_for_concrete_tags_only(self):
+        # 구체적 태그/키워드(avoid 없음) -> fast=True
+        self.fake.intent = QueryIntent("cooperative strategy", include_mechanics=("Cooperative Game",))
+        search_full("협력 게임", 4, 120)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], True)
+
+        # 추상적 분위기/대상 질의(태그·키워드 없음) -> fast=False (풀 Flash 유지)
+        self.fake.intent = QueryIntent("calm family game for grandparents")
+        search_full("할머니와 함께", 4, 120)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], False)
+
+        # 자유 형식 부정(avoid) 포함 -> fast=False (풀 Flash 유지)
+        self.fake.intent = QueryIntent(
+            "peaceful game", include_mechanics=("Cooperative Game",), avoid=("direct conflict",)
+        )
+        search_full("갈등 없는 협력 게임", 4, 120)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], False)
+
+
 if __name__ == "__main__":
     unittest.main()

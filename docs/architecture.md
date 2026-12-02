@@ -55,7 +55,7 @@ graph TD
 | :--- | :--- | :--- |
 | **Environment** | `uv`, `Python 3.12`, `Node.js` (v20.19+) | 가상환경·패키지 관리, 프론트엔드 빌드 |
 | **Data & ML** | `Pandas`, `NumPy`, `SciPy`, `Scikit-learn` | 데이터 정제, 희소 행렬 코사인 유사도, TF-IDF, Truncated SVD(협업 필터링) |
-| **LLM** | `google-genai` (`gemini-3.5-flash-lite`, `gemini-embedding-2`) | 자연어 검색 질의 이해·임베딩·재순위·웹 검색, 추천 이유, 게임 프로필 생성 |
+| **LLM** | `google-genai` (`gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-embedding-2`) | 자연어 검색 질의 이해·임베딩·스마트 라우팅 재순위·웹 검색, 추천 이유, 게임 프로필 생성 |
 | **Embedding (선택)** | `sentence-transformers` (`intfloat/multilingual-e5-small`) | 설명글 임베딩 생성, 이전 방식의 e5 시맨틱 검색 API |
 | **Backend** | `FastAPI`, `Uvicorn` | REST API 서버, Swagger UI 문서화 |
 | **Frontend** | `React 19`, `TypeScript`, `Vite 8`, `Tailwind CSS 4`, `TanStack Query 5`, `Axios`, `lucide-react` | 화면 구성, 서버 데이터 캐시, API 호출, 아이콘 |

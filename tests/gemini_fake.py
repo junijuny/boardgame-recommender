@@ -31,6 +31,7 @@ class FakeGeminiClient:
         self.reasons = reasons
         self.error = error
         self.calls: list[tuple] = []
+        self.rerank_fast_flags: list[bool] = []
 
     def _record(self, *call):
         self.calls.append(call)
@@ -82,8 +83,9 @@ class FakeGeminiClient:
         ]
         return out + list(self.extra_profiles)
 
-    def rerank(self, query, games, players=None, max_time=None, min_time=None):
+    def rerank(self, query, games, players=None, max_time=None, min_time=None, fast=False):
         self._record("rerank", query, games, players, max_time, min_time)
+        self.rerank_fast_flags.append(bool(fast))
         if self.rerank_error is not None:
             raise self.rerank_error
         if self.rerank_result is not None:

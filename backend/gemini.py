@@ -22,18 +22,19 @@ try:
 except ImportError:
     import limits
 
-EXTRACT_MODEL = "gemini-3.8-flash"
+EXTRACT_MODEL = "gemini-3.5-flash"
 EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
 TIMEOUT_SECONDS = 35
-EXTRACT_MAX_TOKENS = 640
+EXTRACT_MAX_TOKENS = 1024
 EXPLAIN_MAX_TOKENS = 1024
 PROFILE_MODEL = "gemini-3.5-flash-lite"
 PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
-RERANK_MODEL = "gemini-3.8-flash"
-RERANK_TIMEOUT_SECONDS = 30
-RERANK_MAX_TOKENS = 1024
+RERANK_MODEL = "gemini-3.5-flash"
+RERANK_FAST_MODEL = "gemini-3.5-flash-lite"
+RERANK_TIMEOUT_SECONDS = 20
+RERANK_MAX_TOKENS = 2048
 WEB_MODEL = "gemini-3.5-flash-lite"
 WEB_TIMEOUT_SECONDS = 8  # 벽시계 상한 (natural_search 가 건다)
 WEB_SDK_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부한다
@@ -73,6 +74,8 @@ class QueryIntent:
     web_query: str = ""
     exact_players: bool = False
     avoid: tuple[str, ...] = ()
+    year_min: int | None = None
+    year_max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,7 @@ class GeminiClient(Protocol):
         players: int | None = None,
         max_time: int | None = None,
         min_time: int | None = None,
+        fast: bool = False,
     ) -> RerankResult: ...
 
     def web_search(self, query: str) -> WebAnswer: ...
@@ -159,8 +163,9 @@ Rules:
   or bluffing party game; "할머니, 할아버지와" -> calm, accessible classic family game with easy rules;
   "우정 파괴" -> cutthroat betrayal and direct player conflict).
   Do not add requirements the request does not imply. Translate Korean meaning into English.
-  If the request has no genre or gameplay aspect at all (only "famous", "best rated", "newest" etc.),
-  set search_text to an empty string.
+  If the request has no genre or gameplay aspect at all (only "famous", "best rated", "newest", or a
+  release year/decade + ranking such as "2000년 이전 명작", "90년대 인기 게임", "best games before 2000"),
+  set search_text to an empty string. Do NOT write release years or decades in search_text.
   A game type defined by player count ("two-player game", "head-to-head", "solo game", 2인용, 혼자 하는)
   IS a gameplay aspect: keep it in search_text (e.g. "a game designed for exactly two players, head-to-head")
   even when sort is popularity, rating or newest.
@@ -192,6 +197,15 @@ Rules:
 - avoid: up to 5 short English phrases for elements, moods, themes, or traits the request explicitly
   wants to avoid (e.g. "direct conflict", "high luck", "player elimination", "heavy reading",
   "fantasy theme"); empty list if none.
+- year_min / year_max: inclusive integer release-year bounds ONLY when the request explicitly mentions a
+  specific year, decade, or period; otherwise null (do NOT set them for plain "newest" / "최신").
+  Examples:
+  - "before 2000" / "2000년 이전" / "2000년 전" -> year_min: null, year_max: 1999
+  - "up to 2000" / "2000년까지" / "2000년 이하" -> year_min: null, year_max: 2000
+  - "since 2015" / "2015년 이후" / "2015년부터" -> year_min: 2015, year_max: null
+  - "after 2015" -> year_min: 2016, year_max: null
+  - "1990s" / "90년대" -> year_min: 1990, year_max: 1999
+  - "2010-2015" / "2010년에서 2015년 사이" -> year_min: 2010, year_max: 2015
 Allowed mechanics: {mechanics}
 Allowed themes: {themes}
 Allowed categories: {categories}
@@ -303,6 +317,12 @@ def _opt_float(value) -> float | None:
     return None if value is None else float(value)
 
 
+def _opt_int(value) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(round(float(value)))
+
+
 def _tags(value) -> tuple[str, ...]:
     if value is None:
         return ()
@@ -338,6 +358,8 @@ def _intent_from_dict(data: dict) -> QueryIntent:
             web_query="" if data.get("web_query") is None else str(data.get("web_query")),
             exact_players=bool(data.get("exact_players")),
             avoid=_tags(data.get("avoid")),
+            year_min=_opt_int(data.get("year_min")),
+            year_max=_opt_int(data.get("year_max")),
         )
     except (TypeError, ValueError, AttributeError) as exc:
         raise GeminiError(f"Unexpected intent response: {exc}") from exc
@@ -386,8 +408,15 @@ class GoogleGeminiClient:
         max_output_tokens: int,
         timeout_seconds: int = TIMEOUT_SECONDS,
         retry_attempts: int | None = None,
+        thinking_level=None,
     ) -> dict:
         t = self._types
+        if thinking_level is None:
+            level = self._thinking_level(model)
+        elif isinstance(thinking_level, str):
+            level = getattr(t.ThinkingLevel, thinking_level)
+        else:
+            level = thinking_level
         try:
             resp = self._client.models.generate_content(
                 model=model,
@@ -396,7 +425,7 @@ class GoogleGeminiClient:
                     response_mime_type="application/json",
                     response_schema=schema,
                     max_output_tokens=max_output_tokens,
-                    thinking_config=t.ThinkingConfig(thinking_level=self._thinking_level(model)),
+                    thinking_config=t.ThinkingConfig(thinking_level=level),
                     http_options=self._http_options(timeout_seconds, retry_attempts=retry_attempts),
                 ),
             )
@@ -431,6 +460,8 @@ class GoogleGeminiClient:
                 "web_query": {"type": "STRING"},
                 "exact_players": {"type": "BOOLEAN"},
                 "avoid": _tag_array(),
+                "year_min": {"type": "INTEGER", "nullable": True},
+                "year_max": {"type": "INTEGER", "nullable": True},
             },
             "required": ["search_text"],
         }
@@ -540,7 +571,7 @@ class GoogleGeminiClient:
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise GeminiError(f"Unexpected profile response: {exc}") from exc
 
-    def rerank(self, query, games, players=None, max_time=None, min_time=None) -> RerankResult:
+    def rerank(self, query, games, players=None, max_time=None, min_time=None, fast: bool = False) -> RerankResult:
         # 검색 도구는 쓰지 않는다
         schema = {
             "type": "OBJECT",
@@ -567,13 +598,15 @@ class GoogleGeminiClient:
         prompt = RERANK_PROMPT.format(
             query=query, filters=filters, games=_compact_json(list(games))
         )
+        model = RERANK_FAST_MODEL if fast else RERANK_MODEL
         data = self._generate(
-            RERANK_MODEL,
+            model,
             prompt,
             schema,
             RERANK_MAX_TOKENS,
             RERANK_TIMEOUT_SECONDS,
             retry_attempts=RERANK_RETRY_ATTEMPTS,
+            thinking_level="LOW",
         )
         try:
             interpretation = data["interpretation"]

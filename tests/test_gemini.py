@@ -32,8 +32,9 @@ class ExtractPromptTest(unittest.TestCase):
         self.assertIn("exact_players", text)
 
     def test_model_allocation(self):
-        self.assertEqual(gemini.EXTRACT_MODEL, "gemini-3.8-flash")
-        self.assertEqual(gemini.RERANK_MODEL, "gemini-3.8-flash")
+        self.assertEqual(gemini.EXTRACT_MODEL, "gemini-3.5-flash")
+        self.assertEqual(gemini.RERANK_MODEL, "gemini-3.5-flash")
+        self.assertEqual(gemini.RERANK_FAST_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.EXPLAIN_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.WEB_MODEL, "gemini-3.5-flash-lite")
 
@@ -42,8 +43,30 @@ class ExtractPromptTest(unittest.TestCase):
 
         client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
         client._types = NS(ThinkingLevel=NS(MINIMAL="minimal", LOW="low"))
-        self.assertEqual(client._thinking_level("gemini-3.8-flash"), "low")
+        self.assertEqual(client._thinking_level("gemini-3.5-flash"), "low")
         self.assertEqual(client._thinking_level("gemini-3.5-flash-lite"), "minimal")
+
+    def test_rerank_fast_flag_selects_fast_model_with_low_thinking(self):
+        from types import SimpleNamespace as NS
+
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        client._types = NS(ThinkingLevel=NS(MINIMAL="minimal", LOW="low"))
+        seen = []
+
+        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=35, retry_attempts=None, thinking_level=None):
+            seen.append((model, thinking_level))
+            return {"interpretation": "Read as: ok", "ranked_ids": [1], "weak_match": False}
+
+        client._generate = fake_generate
+        client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=False)
+        client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=True)
+        self.assertEqual(
+            seen,
+            [
+                (gemini.RERANK_MODEL, "LOW"),
+                (gemini.RERANK_FAST_MODEL, "LOW"),
+            ],
+        )
 
 
 class IntentParsingTest(unittest.TestCase):
@@ -80,7 +103,7 @@ class IntentParsingTest(unittest.TestCase):
         i = gemini._intent_from_dict({
             "age_max": 8, "categories": ["Family", "Party"], "low_text": True,
             "keywords": ["Star Wars"], "terms": ["zombies", "trains"], "exact_players": True,
-            "avoid": ["direct conflict", "high luck"],
+            "avoid": ["direct conflict", "high luck"], "year_min": 1990, "year_max": 1999,
         })
         self.assertEqual(i.age_max, 8.0)
         self.assertEqual(i.categories, ("Family", "Party"))
@@ -89,10 +112,11 @@ class IntentParsingTest(unittest.TestCase):
         self.assertEqual(i.terms, ("zombies", "trains"))
         self.assertIs(i.exact_players, True)
         self.assertEqual(i.avoid, ("direct conflict", "high luck"))
+        self.assertEqual((i.year_min, i.year_max), (1990, 1999))
         d = gemini._intent_from_dict({})
         self.assertEqual(
-            (d.age_max, d.categories, d.low_text, d.keywords, d.terms, d.exact_players, d.avoid),
-            (None, (), False, (), (), False, ()),
+            (d.age_max, d.categories, d.low_text, d.keywords, d.terms, d.exact_players, d.avoid, d.year_min, d.year_max),
+            (None, (), False, (), (), False, (), None, None),
         )
 
     def test_prompts_cover_negation_and_context_rules(self):
@@ -202,7 +226,7 @@ class RerankParsingTest(unittest.TestCase):
 
         client._generate = fake_generate
         client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], players=2, max_time=45)
-        self.assertEqual(seen["model"], "gemini-3.8-flash")
+        self.assertEqual(seen["model"], "gemini-3.5-flash")
         self.assertEqual(seen["timeout_seconds"], gemini.RERANK_TIMEOUT_SECONDS)
         self.assertEqual(seen["retry_attempts"], gemini.RERANK_RETRY_ATTEMPTS)
         self.assertIn("Selected filters: 2 players, up to 45 min", seen["prompt"])
