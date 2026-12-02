@@ -16,7 +16,7 @@ uv run --locked uvicorn backend.main:app --reload --port 8000
 - 클릭해서 요청을 보낼 수 있는 Swagger 문서: http://localhost:8000/docs
 - 서버 종료: 실행한 터미널에서 `Ctrl+C`
 - `.python-version`에 지정된 Python 3.12와 `uv.lock`의 패키지 버전을 사용함
-- `data/embeddings.npz`가 있으면 시작 시 TF-IDF 계산을 건너뛰며, 임베딩이 없을 때만 첫 요청 시 TF-IDF 캐시를 생성함
+- 서버 기동·첫 자연어 검색 속도를 위해 `data/`에 4종 캐시(`startup_cache.pkl`, `tfidf_cache.pkl`, `charts_cache.pkl`, `series_cache.pkl`)를 사용하며, `tfidf_cache.pkl`은 런타임에 `scikit-learn`을 import하지 않는 `LiteTfidfVectorizer`로 로드함. 서버 시작 직후 `lifespan` 백그라운드 스레드에서 자연어 검색 캐시와 Gemini 클라이언트를 선제 적재함
 - 추천 알고리즘과 선택 기능(임베딩, 협업 필터링, 평가) 준비 방법은 [recommendation_pipeline.md](recommendation_pipeline.md), Gemini 자연어 검색은 [natural_search.md](natural_search.md) 참고
 
 ## 2. 요청과 응답
@@ -166,7 +166,7 @@ curl 'http://localhost:8000/charts'
 | `new` | New & Popular | 데이터의 최근 3년(2019\~2021년) 출시작 중 리뷰 1,000개 이상, `BayesAvgRating` 내림차순 |
 
 게임 필드는 장르 게임 필드에 `BggRank`, `NumOwned`, `NumWish`, `NumUserRatings`를 더한 것. 데이터가 2021년 BGG 스냅샷이라 "요즘 뜨는 게임"이 아니라 데이터셋 기준 순위임.
-순위·보유 수·위시 수는 `games.csv`에만 있어서 서버 시작을 늦추지 않도록 첫 요청 때 한 번 계산하고(약 0.2초) 이후엔 기억한 결과를 돌려줌. `GET /charts/most_owned`처럼 차트 하나만 받을 수도 있음.
+순위·보유 수·위시 수는 `games.csv`에서 미리 계산해 `data/charts_cache.pkl`로 캐시해 두고(Docker 배포 이미지에는 빌드 시 생성, 로컬에서는 첫 요청 시 생성 후 재사용) 메모리에도 기억함. `GET /charts/most_owned`처럼 차트 하나만 받을 수도 있음.
 
 ## 3. 오류 처리
 
@@ -253,6 +253,8 @@ Gemini를 쓰는 테스트는 `tests/gemini_fake.py`의 가짜 클라이언트�
 | `test_gemini.py`, `test_rerank.py`, `test_web_search.py` | Gemini 응답 처리, 재순위 결과 검증, 웹 검색 결과 이름 맞추기 |
 | `test_game_profiles.py`, `test_profiles.py`, `test_series.py` | 게임 프로필 생성·읽기, 시리즈 키 |
 | `test_limits.py` | IP별 요청 제한, 일일 호출 예산 |
+| `test_charts.py` | 인기 차트 계산(`charts.py`)과 `GET /charts`, `GET /charts/{key}` 응답 |
+| `test_startup_cache.py` | 시작·TF-IDF(`sklearn` 미import 포함)·차트·시리즈 캐시 생성·재사용·복구 검증 |
 | `test_evaluate_natural.py`, `test_semantic_documents.py` | 자연어 검색 평가 지표, e5 임베딩 문서 구성 |
 
 `test_api.py`의 테스트 메서드가 다음을 검증함. 여러 입력을 확인하는 하위 테스트도 포함.

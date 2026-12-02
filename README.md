@@ -27,7 +27,7 @@
 * **목표**: BoardGameGeek(BGG) 데이터를 정제하고, 메커니즘·테마·설명글·사용자 평점을 결합한 하이브리드 추천 엔진과 Gemini 기반 자연어 검색을 FastAPI 백엔드와 React 프론트엔드로 서비스
 * **수행 기간**: 7주 (주당 6\~8시간) + 추가 고도화
 * **참여 인원**: 4명
-* **배포**: 백엔드 Google Cloud Run (Docker, GitHub Actions), 프론트엔드 Vercel
+* **배포**: 백엔드 Google Cloud Run (Docker 멀티스테이지, GitHub Actions, Cloud Scheduler 워밍업), 프론트엔드 Vercel
 
 ---
 

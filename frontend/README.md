@@ -36,7 +36,7 @@ npm run preview   # 빌드 결과 미리보기
 ## 화면 구성
 
 ```text
-App.tsx
+App.tsx               앱 마운트 시 GET /(useServerInfo) 선제 호출로 백엔드 워밍업
 ├── Header            모든 화면 위의 헤더: 로고(시작 화면으로) + 메뉴 3개
 ├── StartScreen       시작 화면: 제목, 버튼 3개, 위에서 아래로 흐르는 무작위 게임 사진 두 줄
 ├── RecommendScreen   "Find games" 화면. 탭 두 개 (서버가 자연어 검색을 꺼 두면 By game만)
@@ -56,7 +56,7 @@ App.tsx
 | `public/favicon.png` | 주사위 파비콘 이미지 (`index.html`에서 연결) |
 | `src/screens/` | 화면 단위 컴포넌트 |
 | `src/components/SimilarSearch.tsx` | "By game" 탭. 기준 게임·인원·시간으로 추천, Refresh |
-| `src/components/DescriptionSearch.tsx` | "By description" 탭. 자연어 검색, 해석·약한 일치 안내, "Switch to By game" 버튼 |
+| `src/components/DescriptionSearch.tsx` | "By description" 탭. 자연어 검색, 단계별 대기 안내, 해석·약한 일치 안내, "Switch to By game" 버튼 |
 | `src/components/ResultList.tsx` | 두 탭이 같이 쓰는 결과 목록과 로딩 뼈대. 이유 문장(없으면 메커니즘 칩) 표시 |
 | `src/components/SearchNotice.tsx` | "조건에 맞는 게임 없음" 안내 |
 | `src/components/WebResultBox.tsx` | 웹 검색 요약과 Google 검색어 추천 위젯 ("From the web", 샌드박스 iframe, 새 탭으로 열기) |
@@ -67,7 +67,7 @@ App.tsx
 | `src/components/SelectedGameCard.tsx` | 선택한 기준 게임 표시 |
 | `src/components/ChoicePickers.tsx` | 인원(숫자 + players)·플레이 시간(막대) 선택 버튼 묶음 |
 | `src/components/GameDetailModal.tsx` | 게임 상세 팝업 |
-| `src/components/LoadingParts.tsx` | 로딩 뼈대, "Starting the server" 안내, 오류 안내 |
+| `src/components/LoadingParts.tsx` | 로딩 뼈대, 진행 안내(`LoadingNotice` / `ServerWakeNotice`), 오류 안내 |
 | `src/components/GameThumb.tsx` | 게임 표지 이미지 (없으면 이름 첫 글자) |
 | `src/components/DiceBadge.tsx` | 주사위 로고 |
 | `src/components/DifficultyPips.tsx` | 난이도 5칸 표시 |
@@ -84,10 +84,11 @@ App.tsx
 | 상태 | 화면 |
 | :--- | :--- |
 | 처음 불러오는 중 (`isPending`) | 내용이 들어올 자리에 회색 로딩 뼈대 |
-| 4초 넘게 처음 불러오는 중 | 뼈대 위에 "Starting the server" 안내 (배포 서버가 잠에서 깨는 데 최대 1분) |
+| 4초 넘게 처음 불러오는 중 (일반 화면) | 뼈대 위에 "Starting the server" 안내 (`ServerWakeNotice`, 배포 서버가 잠에서 깨는 데 최대 1분) |
+| `By description` 검색 대기 | 서버 응답 전이면 "Starting the server", 서버가 켜진 상태에서는 3초 뒤 "Analyzing your description", 12초 이상 길어지면 "Taking a little longer" 안내 (`LoadingNotice`) |
 | 데이터가 있는 상태에서 다시 불러오는 중 (`isFetching`) | 기존 내용은 그대로, 헤더 아래 진행 막대 |
 | 실패 (`isError`) | 오류 안내와 "Try again" 버튼 |
 
-움직이는 효과(뼈대 반짝임, 사진 흐름, 주사위 흔들림, 진행 막대)는 운영체제의 "동작 줄이기" 설정을 켜면 멈춥니다.
+앱이 열리면 `App.tsx`에서 `useServerInfo()`(`GET /`)를 선제 호출해 사용자가 검색어를 입력하는 동안 백엔드를 미리 워밍업합니다. 움직이는 효과(뼈대 반짝임, 사진 흐름, 주사위 흔들림, 진행 막대)는 운영체제의 "동작 줄이기" 설정을 켜면 멈춥니다.
 
 사용하는 API는 `GET /`(자연어 검색·이유 문장 사용 가능 여부), `GET /games/search`, `GET /games/filter`, `POST /recommend`, `POST /search/natural`, `POST /explain`, `GET /games/{bgg_id}`, `GET /genres`, `GET /genres/{key}/games`, `GET /charts`입니다. 요청·응답 형식은 [backend_api.md](../docs/backend_api.md)를 참고하세요.

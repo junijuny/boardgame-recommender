@@ -214,6 +214,7 @@
   - [x] 5. **정확도 개선**: 평가 질의 40개 도입, 시리즈 묶기, 나이·언어·인원 적합도 신호, 게임 프로필·프로필 임베딩, Gemini 재순위, 약한 일치 안내. Hit@5 0.82 → 0.97.
   - [x] 6. **웹 검색**: 수상 목록·제작자 국적처럼 바깥 사실이 필요한 질문은 Google Search 근거로 게임을 찾고 "From the web" 상자로 표시 (약관상 결과를 캐시·저장하지 않음).
   - [x] 7. **게임 이름 감지**: "games like Catan"처럼 쓰면 By game 탭으로 바로 전환, 같은 이름 판본 중복 제외, 플레이 시간 0인 게임 제외.
+  - [x] 8. **콜드스타트·첫 검색 지연 최적화**: `LiteTfidfVectorizer`로 런타임 `scikit-learn` import 제거, 4종 캐시(`startup`, `tfidf`, `charts`, `series`) + 멀티스테이지 Docker 슬림화(원본 CSV 약 72MB 제거), FastAPI `lifespan` 백그라운드 워밍업, `App.tsx` 선제 워밍업(`useServerInfo`), Cloud Scheduler 주 사용 시간대(09:00~23:50 KST) 10분 간격 워밍업 자동 동기화, `By description` 단계별 대기 안내 UI 적용.
 
 ## 💡 프로젝트 추진 가이드 & 회고
 

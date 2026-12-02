@@ -140,7 +140,7 @@ uv run uvicorn main:app --reload --port 8000
 ```
 - **서버 주소**: `http://localhost:8000`
 - **인터랙티브 API 문서 (Swagger UI)**: `http://localhost:8000/docs`
-- `data/embeddings.npz`가 있으면 서버 시작 시 TF-IDF 계산을 건너뛰며, 임베딩이 없을 때만 첫 요청 시 `data/tfidf_cache.joblib` 캐시를 생성합니다.
+- 서버 기동·첫 검색 속도를 위해 `data/`에 4종 캐시(`startup_cache.pkl`, `tfidf_cache.pkl`, `charts_cache.pkl`, `series_cache.pkl`)를 자동 생성해 재사용합니다. 특히 `tfidf_cache.pkl`은 경량 변환기(`LiteTfidfVectorizer`)로 읽어 런타임에 `scikit-learn`을 import하지 않으며, 서버 시작 직후 백그라운드(`lifespan`)에서 자연어 검색 캐시와 Gemini 클라이언트를 선제 적재합니다.
 - `http://localhost:8000/` 응답의 `signals`에서 현재 사용 중인 추천 신호를 확인할 수 있습니다.
 
 ### 5.2 자동 테스트

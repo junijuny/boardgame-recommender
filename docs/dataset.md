@@ -20,9 +20,10 @@
 | `data/natural_eval_results/*.json` | 자연어 검색 평가 결과 | `backend/evaluate_natural.py` | ✅ |
 | `data/user_ratings.csv` | 사용자별 평점 (수백 MB). 협업 필터링 재학습·성능 평가에만 필요 | Kaggle | ❌ 각자 다운로드 |
 | `data/natural_eval_cache.json` | 평가용 의도·질의 벡터 캐시 | `evaluate_natural` 실행 시 자동 | ❌ |
+| `data/*_cache.pkl` | 런타임 캐시 4종 (`startup`, `tfidf`, `charts`, `series`) — 기동·첫 검색 지연 단축 | 서버 실행·Docker 빌드 시 자동 | ❌ |
 
 - 서버는 시작할 때 있는 파일에 맞춰 기능을 켭니다. 예를 들어 `gemini_embeddings.npz`가 없으면 자연어 검색만 꺼집니다.
-- 게임 데이터를 바꿨다면 위 산출물을 다시 만들어 함께 커밋해야 배포에 반영됩니다 (배포 이미지에 `data/`가 통째로 들어감).
+- 게임 데이터를 바꿨다면 위 산출물을 다시 만들어 함께 커밋해야 배포에 반영됩니다. 배포 이미지에는 `data/`의 모델 산출물과 빌드 시 생성한 캐시(`*_cache.pkl`)만 들어가며, 런타임에 불필요한 원본 CSV 4개(약 72MB)와 오프라인 평가 파일은 제외됩니다.
 - 각 파일을 다시 만드는 방법은 [추천 파이프라인](recommendation_pipeline.md)과 [자연어 검색](natural_search.md)을 참고하세요.
 
 ## 2. `clean_games.csv` 주요 컬럼

@@ -60,7 +60,7 @@ graph TD
 | **Backend** | `FastAPI`, `Uvicorn` | REST API 서버, Swagger UI 문서화 |
 | **Frontend** | `React 19`, `TypeScript`, `Vite 8`, `Tailwind CSS 4`, `TanStack Query 5`, `Axios`, `lucide-react` | 화면 구성, 서버 데이터 캐시, API 호출, 아이콘 |
 | **Quality** | `unittest` + `httpx`(TestClient), `ruff`, `oxlint`, `tsc`, GitHub Actions | 테스트, Python·TS 린트·타입 검사, PR·main 자동 테스트 |
-| **Deploy** | `Docker`, `Google Cloud Run`, `Vercel`, `GitHub Actions` | 백엔드·프론트엔드 배포 및 자동 배포 |
+| **Deploy** | `Docker`, `Google Cloud Run`, `Cloud Scheduler`, `Vercel`, `GitHub Actions` | 백엔드·프론트엔드 자동 배포 및 주 사용 시간대 워밍업 |
 | **Collaboration** | `Git`, `GitHub`, `Jupyter Lab`, `VS Code` | 버전 관리, 데이터 탐색(EDA) |
 
 ---
@@ -71,19 +71,20 @@ graph TD
 boardgame-recommender/
 ├── .github/workflows/
 │   ├── test.yml                    # PR·main push 시 백엔드 테스트 자동 실행
-│   └── deploy-backend.yml          # main push 시 Google Cloud Run 자동 배포
+│   └── deploy-backend.yml          # main push 시 Google Cloud Run 자동 배포 및 Cloud Scheduler 워밍업 동기화
 ├── backend/                        # FastAPI 서버 & 추천 엔진
-│   ├── main.py                     # REST API 엔드포인트, CORS, 요청 제한
+│   ├── main.py                     # REST API 엔드포인트, CORS, 요청 제한, lifespan 백그라운드 워밍업
 │   ├── recommend_engine.py         # 조건 필터, 하이브리드 점수, 변형판 감점, MMR, 게임 이름 감지
-│   ├── features.py                 # 데이터·특징 행렬 로드 (메커니즘, 테마, 카테고리, TF-IDF, 임베딩, CF)
+│   ├── features.py                 # 데이터·특징 행렬 로드, 시작·TF-IDF(LiteTfidfVectorizer) 캐시
 │   ├── genres.py                   # 장르별 대표 게임 (GET /genres, GET /genres/{key}/games)
+│   ├── charts.py                   # 인기 차트 및 차트 캐시 (GET /charts, GET /charts/{key})
 │   ├── natural_search.py           # 자연어 검색 파이프라인 (POST /search/natural)
 │   ├── gemini.py                   # Gemini 호출 창구 (의도 추출, 임베딩, 이유, 프로필, 재순위, 웹 검색)
 │   ├── rerank.py                   # Gemini 재순위 결과 검증
 │   ├── web_search.py               # Google Search 근거 결과를 우리 게임과 맞추기
 │   ├── explain.py                  # 추천 이유 한 문장 (POST /explain)
 │   ├── profiles.py                 # 게임 프로필(game_profiles.json) 읽기
-│   ├── series.py                   # 같은 시리즈(확장·버전·외전) 묶기 키
+│   ├── series.py                   # 같은 시리즈(확장·버전·외전) 묶기 키 및 캐시
 │   ├── limits.py                   # IP별 요청 제한, 일일 Gemini 호출 예산
 │   ├── semantic.py                 # e5 임베딩 모델 로드·인코딩 (선택 기능)
 │   ├── build_embeddings.py         # data/embeddings.npz 생성
@@ -97,9 +98,9 @@ boardgame-recommender/
 │   ├── .env.example                # VITE_BASE_URL 예시
 │   ├── vite.config.js              # 개발 서버 포트, /api 프록시
 │   └── src/
-│       ├── App.tsx                 # 화면 전환 (시작 / Find games / 장르) + 헤더
-│       ├── screens/                # StartScreen, RecommendScreen, GenreScreen
-│       ├── components/             # SimilarSearch, DescriptionSearch, ResultList, GameDetailModal 등
+│       ├── App.tsx                 # 화면 전환 (시작 / Find games / 장르 / 인기 차트), 헤더, 선제 워밍업(useServerInfo)
+│       ├── screens/                # StartScreen, RecommendScreen, GenreScreen, ChartScreen
+│       ├── components/             # SimilarSearch, DescriptionSearch, ResultList, LoadingParts, GameDetailModal 등
 │       ├── api.ts / queries.ts     # 백엔드 요청 함수 / TanStack Query 훅
 │       └── types.ts                # 백엔드 응답 타입
 ├── data/                           # 데이터셋과 모델 산출물 (dataset.md 참고)
@@ -108,9 +109,9 @@ boardgame-recommender/
 │   ├── read_game_csv.ipynb         # EDA, 정제
 │   ├── clean_data.py               # 결측치·이상치 정제 → clean_games.csv
 │   └── cosine_similarity.ipynb     # TF-IDF 코사인 유사도 실습
-├── tests/                          # 자동 테스트 (API, 자연어 검색, Gemini 가짜 객체 등)
+├── tests/                          # 자동 테스트 (API, 자연어 검색, 시작·TF-IDF 캐시, Gemini 가짜 객체 등)
 ├── docs/                           # 프로젝트 문서
 │   └── superpowers/                # 기능별 설계(specs)·구현 계획(plans) 기록
-├── Dockerfile                      # 백엔드 배포 이미지 (Cloud Run)
+├── Dockerfile                      # 백엔드 멀티스테이지 배포 이미지 (Cloud Run, 빌드 시 캐시 생성·원본 CSV 제외)
 └── pyproject.toml / uv.lock        # Python 의존성
 ```
