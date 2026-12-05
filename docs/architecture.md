@@ -55,7 +55,7 @@ graph TD
 | :--- | :--- | :--- |
 | **Environment** | `uv`, `Python 3.12`, `Node.js` (v20.19+) | 가상환경·패키지 관리, 프론트엔드 빌드 |
 | **Data & ML** | `Pandas`, `NumPy`, `SciPy`, `Scikit-learn` | 데이터 정제, 희소 행렬 코사인 유사도, TF-IDF, Truncated SVD(협업 필터링) |
-| **LLM** | `google-genai` (`gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-embedding-2`) | 자연어 검색 질의 이해·임베딩·스마트 라우팅 재순위·웹 검색, 추천 이유, 게임 프로필 생성 |
+| **LLM** | `google-genai` (`gemini-4-hydrogen`, `gemini-3.5-flash-lite`, `gemini-embedding-2`) | 자연어 검색 질의 이해·Reverse-RAG 후보 제안·임베딩·스마트 라우팅 재순위·웹 검색, 추천 이유, 게임 프로필 생성 |
 | **Embedding (선택)** | `sentence-transformers` (`intfloat/multilingual-e5-small`) | 설명글 임베딩 생성, 이전 방식의 e5 시맨틱 검색 API |
 | **Backend** | `FastAPI`, `Uvicorn` | REST API 서버, Swagger UI 문서화 |
 | **Frontend** | `React 19`, `TypeScript`, `Vite 8`, `Tailwind CSS 4`, `TanStack Query 5`, `Axios`, `lucide-react` | 화면 구성, 서버 데이터 캐시, API 호출, 아이콘 |
@@ -78,13 +78,13 @@ boardgame-recommender/
 │   ├── features.py                 # 데이터·특징 행렬 로드, 시작·TF-IDF(LiteTfidfVectorizer) 캐시
 │   ├── genres.py                   # 장르별 대표 게임 (GET /genres, GET /genres/{key}/games)
 │   ├── charts.py                   # 인기 차트 및 차트 캐시 (GET /charts, GET /charts/{key})
-│   ├── natural_search.py           # 자연어 검색 파이프라인 (POST /search/natural)
+│   ├── natural_search.py           # 자연어 검색 파이프라인 (Reverse-RAG, 인기도 모드, 필터 오버라이드, 즉시 재정렬)
 │   ├── gemini.py                   # Gemini 호출 창구 (의도 추출, 임베딩, 이유, 프로필, 재순위, 웹 검색)
 │   ├── rerank.py                   # Gemini 재순위 결과 검증
 │   ├── web_search.py               # Google Search 근거 결과를 우리 게임과 맞추기
 │   ├── explain.py                  # 추천 이유 한 문장 (POST /explain)
 │   ├── profiles.py                 # 게임 프로필(game_profiles.json) 읽기
-│   ├── series.py                   # 같은 시리즈(확장·버전·외전) 묶기 키 및 캐시
+│   ├── series.py                   # 같은 시리즈(확장·버전·외전·외국어판·이명) 묶기 키 및 캐시
 │   ├── limits.py                   # IP별 요청 제한, 일일 Gemini 호출 예산
 │   ├── semantic.py                 # e5 임베딩 모델 로드·인코딩 (선택 기능)
 │   ├── build_embeddings.py         # data/embeddings.npz 생성

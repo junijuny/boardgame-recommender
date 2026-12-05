@@ -32,7 +32,7 @@ flowchart LR
 
 ### 1. 질의 이해
 
-`gemini-3.5-flash`(`ThinkingLevel.LOW`)가 검색어를 다음 조건으로 바꿈. 인원·시간은 화면 값만 사용함.
+`gemini-4-hydrogen`(`ThinkingLevel.LOW`, `EXTRACT_MAX_TOKENS=4096`)가 검색어를 다음 조건으로 바꿈. 인원·시간은 화면 값만 사용함.
 
 | 필드 | 의미 |
 | --- | --- |
@@ -45,10 +45,11 @@ flowchart LR
 | `sort` | 순위 기준 (`relevance`·`popularity`·`rating`·`newest`, 아래 "순위 질의") |
 | `low_text` | 설명이 짧은 게임을 찾는지 여부 |
 | `keywords` | 메타데이터 키워드 (시리즈·제작자·국가) |
-| `terms` | 단어 일치용 단어 (최대 3개) |
+| `terms` | 단어 일치용 단어 (최대 3개; 과장·비유 표현의 문자적 명사는 제외) |
 | `needs_web`, `web_query` | 바깥 사실이 필요한지, 필요하면 웹 검색어 |
 | `exact_players` | 2인 전용·솔로 등 특정 인원 전용 게임 요청 여부 |
 | `avoid` | 자유 형식 제외 요소 (최대 5개, 예: `"direct conflict"`, `"high luck"`) |
+| `candidate_titles` | Reverse-RAG용 영문 BGG 공식 후보 제목 (최대 10개; 순위·웹·억지 질의는 빈 목록) |
 
 검색어를 짧게 옮기면("game exploring space") 제목이나 설명글에 같은 단어가 들어간 게임이 올라와서 `search_text`를 묘사 문장으로 쓰게 함.
 
@@ -58,7 +59,11 @@ flowchart LR
 
 ### 3. 하드 필터
 
-- 인원, 최대 시간, 평점 5.5 이상, **리뷰 1,000개 이상**(장르 화면과 같은 기준)
+- 인원, 플레이 시간 구간, **인기도 모드(`popularity_mode`)**:
+  - `all` (기본): 평점 5.5 이상, 리뷰 1,000개 이상 (장르 화면과 같은 기준)
+  - `mainstream` (`Popular`): 평점 5.5 이상, 리뷰 5,000개 이상 (대표 인기작 풀)
+  - `hidden_gems` (`Hidden gems`): 평점 6.2 이상, 리뷰 300~5,000개 (숨은 명작 풀, 시리즈 대표 선택 시 평점 우선)
+- **편집 가능한 조건 오버라이드(`filter_overrides`)**: 응답의 `filters`로 내려간 추출 조건(카테고리·포함/제외 태그·난이도·나이·연도·`low_text`·`exact_players`)을 사용자가 화면 칩에서 수정해 보내면 캐시된 의도 위에 덮어쓰고 재검증함
 - 제외 태그를 가진 게임 제외. 난이도(`±0.4`)·권장 나이(`+2세`)는 여유 마진을 두고 필터링하며, 요청 범위를 벗어난 정도는 소프트 점수에서 선형 감점함 (난이도·나이를 모르는 게임은 남김)
 - **출시 연도 필터**: `year_min` 또는 `year_max`가 있으면 출시 연도 미상(`YearPublished == 0`)을 제외하고 해당 구간에 속하는 게임만 남김 (예: "2000년 이전 명작" → 1999년 이하 게임만 평점순 정렬)
 - `exclude_ids`의 게임과, 그 게임과 **이름이 같은 다른 판본**도 제외 (`recommend_engine.exclude_mask`)
@@ -76,16 +81,18 @@ flowchart LR
 - 유사도 = 0.7·임베딩 + 0.15·IDF 가중 포함 태그 일치 비율 + 0.15·단어 일치(`terms`). 없는 신호는 빼고 나머지 비중으로 다시 맞춤
 - 최종 점수 = 0.65·유사도 + 0.2·평점 + 0.15·보조 신호(추천 인원 적합도, 언어 의존도, 난이도·연령 여유 구간 적합도, 전용 인원 적합도)
 
-### 6. 시리즈 묶기
+### 6. 시리즈 묶기 & Reverse-RAG 후보 합집합
 
-같은 시리즈(확장·버전·외전)는 대표 한 게임만 남김 (태그 일치가 많은 것, 같으면 리뷰 수가 많은 것). 웹 또는 소수 메타데이터가 확인한 대표 게임은 점수가 낮아도 재순위 후보 25개에 항상 들어가도록 목록 맨 앞에 둠.
+- 같은 시리즈(확장·버전·외전·외국어판·리임플리멘테이션)는 대표 한 게임만 남김 (태그 일치가 많은 것, 같으면 리뷰 수·숨은 명작 모드에서는 평점이 높은 것). `backend/series.py`는 출판사·디자이너 괄호 라벨이 없는 순수 게임 시리즈 `Family` 전체(예: `Mysterium`↔`Tajemnicze Domostwo`), 대표 게임과 `Family` 키 통일(`Kingdomino`↔`Kingdomino Duel`), 악센트·접두사·이명 매핑(`Twice as Clever!`↔`That's Pretty Clever!`, `Eat Poop You Cat`↔`Telestrations`, `Brass: Lancashire`↔`Brass: Birmingham`)까지 통합함
+- **Reverse-RAG 후보 합집합(`_build_shortlist`)**: 1단계에서 LLM이 제안한 `candidate_titles` 중 DB에 실존하고 **모든 하드 필터를 통과한 게임**(최대 10개)을 시리즈 대표로 변환해, 임베딩·점수 상위 후보와 합집합으로 총 25개(`SHORTLIST_SIZE`)의 재순위 후보를 구성함. 웹 또는 소수 메타데이터가 확인한 대표 게임은 최우선 고정
 
-### 7. Gemini 재순위 (스마트 라우팅)
+### 7. Gemini 재순위 (스마트 라우팅 & 즉시 재정렬)
 
-- 점수 상위 후보 25개(`SHORTLIST_SIZE`)와 선택된 인원·시간(`Selected filters`)을 Gemini(`ThinkingLevel.LOW`)에 넘겨 질문에 맞는 순서로 다시 정하고, 질문 해석 한 줄(`interpretation`, "Read as: ...")과 약한 일치 여부(`weak_match`)를 함께 돌려줌. 재순위 결과 뒤에 기존 순서를 이어 붙여 시리즈당 1개로 5개를 채움
-- **스마트 라우팅**: 구체적 메커니즘·테마·키워드가 있고 자유 형식 제외(`avoid`)가 없는 질의(장르·시리즈·외부)는 `gemini-3.5-flash-lite`로 빠르게(~1초) 재순위하고, 추상적 대상·분위기·부정어 질의(audience·mood 등)는 `gemini-3.5-flash`를 유지해 속도와 정밀도를 함께 확보함
-- 재순위 호출이 12초(`RERANK_WALL_SECONDS`) 안에 끝나지 않거나 실패하면 건너뛰고, 이때만 기존 점수 순서에서 MMR(다양성 재정렬)로 5개를 고름
-- 결과는 질의·인원·시간별로 캐시해 "Refresh"는 다시 호출하지 않음
+- 점수·Reverse-RAG 합집합 상위 후보 25개(`SHORTLIST_SIZE`)와 선택된 인원·시간(`Selected filters`)을 Gemini(`ThinkingLevel.LOW`, `RERANK_MAX_TOKENS=4096`)에 넘겨 질문에 맞는 순서로 다시 정하고, 질문 해석 한 줄(`interpretation`, "Read as: ...")과 약한 일치 여부(`weak_match`)를 함께 돌려줌. 프롬프트에 메커니즘 다양성, 일반 분위기 질의의 헤비 캠페인(`weight >= 3.5`) 상단 노출 방지, 이명·외국어판 중복 금지, 과장 표현 `weak_match` 의도 우선 규칙이 포함됨. 재순위 결과 뒤에 기존 순서를 이어 붙여 시리즈당 1개로 5개를 채움
+- **스마트 라우팅**: 구체적 메커니즘·테마·키워드가 있고 자유 형식 제외(`avoid`)가 없는 질의(장르·시리즈·외부)는 `gemini-3.5-flash-lite`로 빠르게(~1초) 재순위하고, 추상적 대상·분위기·부정어 질의(audience·mood 등)는 `gemini-4-hydrogen`을 사용해 정밀도와 다양성을 확보함
+- **즉시 재정렬(`skip_rerank: true`)**: 사용자가 조건 칩을 끄거나 인기도 토글을 바꿀 때는 캐시된 의도·임베딩 벡터를 재사용하고 재순위를 생략해 추가 LLM 호출 없이(~50ms) MMR 로컬 재정렬 결과를 반환함. 원래 조건으로 `Reset filters`하거나 최초 인기도 모드로 되돌릴 때는 `skip_rerank: false`로 캐시된 재순위 결과를 그대로 복원함
+- 재순위 호출이 15초(`RERANK_WALL_SECONDS`) 안에 끝나지 않거나 실패하면 건너뛰고, 이때만 기존 점수 순서에서 MMR(다양성 재정렬)로 5개를 고름
+- 결과는 질의·인원·시간 구간·인기도 모드·필터 오버라이드별로 캐시해 "Refresh"와 원복 시 다시 호출하지 않음
 - `weak_match`가 true면 화면이 "We couldn't find a close match. These are the nearest games."를 띄우고, `/explain`은 `weak_match`를 받아 이유 문장을 부드럽게 씀. 재순위 결과를 기존 순서로 채워야 했을 때도 true
 
 ## 2. 웹 검색
@@ -184,6 +191,6 @@ uv run --env-file .env python -m backend.evaluate_natural --label <이름>
 
 - 5단계: 전체 Hit@5 0.97 → **1.00**, Precision@5 0.53 → **0.58**, Recall@25 0.64 → **0.66**, `no_answer` 약한 일치 0.83 → **1.00** (정상 질의 오탐 0). 시리즈 중복률 0, 나쁜 게임 비율 0 유지
 - 2인 순위 질의(`Most popular two-player game`) Precision@5 0.60 → 1.00 / Recall@25 0.30 → 0.90, `"할머니, 할아버지"` Precision@5 0.20 → 1.00, `"A pirate-themed game"` Hit@5 0.00 → 1.00 개선
-- `SHORTLIST_SIZE` 25 유지. `RERANK_WALL_SECONDS`는 `gemini-3.8-flash` `LOW` 추론을 고려해 12초로 설정
+- `SHORTLIST_SIZE` 25 유지. 현재 운영 모델은 의도 추출·추상 재순위에 `gemini-4-hydrogen`(`LOW`), 경량 재순위·이유·웹 검색에 `gemini-3.5-flash-lite`를 사용하며 `RERANK_WALL_SECONDS`는 15초로 설정
 
 설계 배경은 [superpowers/specs/2026-11-15-natural-search-accuracy-design.md](superpowers/specs/2026-11-15-natural-search-accuracy-design.md) 참고.

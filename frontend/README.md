@@ -41,7 +41,7 @@ App.tsx               앱 마운트 시 GET /(useServerInfo) 선제 호출로 �
 ├── StartScreen       시작 화면: 제목, 버튼 3개, 위에서 아래로 흐르는 무작위 게임 사진 두 줄
 ├── RecommendScreen   "Find games" 화면. 탭 두 개 (서버가 자연어 검색을 꺼 두면 By game만)
 │   ├── SimilarSearch      By game: 게임 검색 → 인원·시간 선택 → 추천 Top 5 (Refresh: 본 게임을 exclude_ids로 빼고 다른 5개)
-│   └── DescriptionSearch  By description: 원하는 게임을 문장으로 설명 → Top 5, 해석 한 줄·약한 일치·웹 결과 표시
+│   └── DescriptionSearch  By description: 원하는 게임을 문장으로 설명 → Top 5, 해석 한 줄·편집 가능한 조건 칩·인기도 토글(All/Popular/Hidden gems)·약한 일치·웹 결과 표시
 │                          ("games like Catan"이면 By game 탭으로 넘어가 바로 추천)
 ├── GenreScreen       8개 장르별 대표 게임 (Refresh: 본 게임을 exclude_ids로 빼고 같은 장르의 다른 게임)
 ├── ChartScreen       인기 차트 4개(Top ranked, Most owned, Most wanted, Recent hits)의 1~10위 순위 리스트
@@ -56,7 +56,7 @@ App.tsx               앱 마운트 시 GET /(useServerInfo) 선제 호출로 �
 | `public/favicon.png` | 주사위 파비콘 이미지 (`index.html`에서 연결) |
 | `src/screens/` | 화면 단위 컴포넌트 |
 | `src/components/SimilarSearch.tsx` | "By game" 탭. 기준 게임·인원·시간으로 추천, Refresh |
-| `src/components/DescriptionSearch.tsx` | "By description" 탭. 자연어 검색, 단계별 대기 안내, 해석·약한 일치 안내, "Switch to By game" 버튼 |
+| `src/components/DescriptionSearch.tsx` | "By description" 탭. 자연어 검색, 인기도 토글(`All`·`Popular`·`Hidden gems`), 편집 가능한 조건 칩(`✕`·`Reset filters`, 즉시 재정렬 및 원복 시 캐시 복원), 단계별 대기 안내, 해석·약한 일치 안내, "Switch to By game" 버튼 |
 | `src/components/ResultList.tsx` | 두 탭이 같이 쓰는 결과 목록과 로딩 뼈대. 이유 문장(없으면 메커니즘 칩) 표시 |
 | `src/components/SearchNotice.tsx` | "조건에 맞는 게임 없음" 안내 |
 | `src/components/WebResultBox.tsx` | 웹 검색 요약과 Google 검색어 추천 위젯 ("From the web", 샌드박스 iframe, 새 탭으로 열기) |
