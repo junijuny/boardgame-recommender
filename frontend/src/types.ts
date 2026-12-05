@@ -97,6 +97,25 @@ export interface ServerInfo {
   explanations: boolean;
 }
 
+// 인기도 모드: all = 전체(리뷰 1,000+), mainstream = 대표작(5,000+), hidden_gems = 숨은 명작(300~5,000 & 평점 6.2+)
+export type PopularityMode = "all" | "mainstream" | "hidden_gems";
+
+// 자연어 검색에서 추출되어 칩으로 편집할 수 있는 구조화 필터
+export interface NaturalSearchFilters {
+  include_mechanics: string[];
+  exclude_mechanics: string[];
+  include_themes: string[];
+  exclude_themes: string[];
+  categories: string[];
+  weight_min: number | null;
+  weight_max: number | null;
+  age_max: number | null;
+  year_min: number | null;
+  year_max: number | null;
+  low_text: boolean;
+  exact_players: boolean;
+}
+
 // 자연어 검색 요청 바디 (POST /search/natural)
 export interface NaturalSearchRequest {
   query: string;
@@ -105,6 +124,9 @@ export interface NaturalSearchRequest {
   min_time?: number;
   max_time: number | null;
   exclude_ids?: number[];
+  popularity_mode?: PopularityMode;
+  filter_overrides?: Partial<NaturalSearchFilters> | null;
+  skip_rerank?: boolean;
 }
 
 // 자연어 검색 결과 한 개: 필터 결과 + 유사도와 겹친 메커니즘·테마
@@ -123,12 +145,13 @@ export interface WebResult {
   suggestions_html: string;
 }
 
-// 자연어 검색 응답: 게임 목록 + 질문 해석 + 약한 일치 여부
+// 자연어 검색 응답: 게임 목록 + 질문 해석 + 약한 일치 여부 + 추출된 필터
 export interface NaturalSearchResponse {
   games: NaturalGame[];
   interpretation: string | null;
   weak_match: boolean;
   web: WebResult | null;
+  filters?: NaturalSearchFilters | null;
   suggested_game?: GameSummary | null;
   redirect_to_game?: boolean;
 }

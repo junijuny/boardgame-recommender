@@ -66,6 +66,13 @@ class SeriesKeysTest(unittest.TestCase):
         keys = series.series_keys(df, 1000, base_games={20: "Alpha"})
         self.assertEqual(keys[0], keys[1])
 
+    def test_foreign_editions_reimplementations_and_aliases_group(self):
+        self.assertEqual(key("Mysterium"), key("Tajemnicze Domostwo"))
+        self.assertEqual(key("Telestrations"), key("Eat Poop You Cat"))
+        self.assertEqual(key("That's Pretty Clever!"), key("Twice as Clever!"))
+        self.assertEqual(key("Kingdomino"), key("Kingdomino Duel"))
+        self.assertEqual(key("Brass: Lancashire"), key("Brass: Birmingham"))
+
     def test_unrelated_games_have_distinct_keys(self):
         self.assertNotEqual(key("Catan"), key("Pandemic"))
 

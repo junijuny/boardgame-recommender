@@ -59,13 +59,25 @@ export async function getServerInfo() {
 }
 
 // 자연어 검색 (최대 5개). exclude_ids는 recommend와 같이 비어 있으면 보내지 않는다.
-export async function naturalSearch({ query, players, min_time, max_time, exclude_ids }: NaturalSearchRequest) {
+export async function naturalSearch({
+  query,
+  players,
+  min_time,
+  max_time,
+  exclude_ids,
+  popularity_mode,
+  filter_overrides,
+  skip_rerank,
+}: NaturalSearchRequest) {
   const res = await api.post<NaturalSearchResponse | NaturalGame[]>("/search/natural", {
     query,
     players,
     min_time,
     max_time,
     ...(exclude_ids && exclude_ids.length > 0 ? { exclude_ids } : {}),
+    ...(popularity_mode && popularity_mode !== "all" ? { popularity_mode } : {}),
+    ...(filter_overrides ? { filter_overrides } : {}),
+    ...(skip_rerank ? { skip_rerank: true } : {}),
   });
   // 배포 중(프런트가 먼저 나가는 동안) 옛 서버는 배열을 돌려준다: 한 번의 배포 동안만 받아 준다
   if (Array.isArray(res.data)) {
@@ -74,6 +86,7 @@ export async function naturalSearch({ query, players, min_time, max_time, exclud
       interpretation: null,
       weak_match: false,
       web: null,
+      filters: null,
       suggested_game: null,
       redirect_to_game: false,
     } satisfies NaturalSearchResponse;

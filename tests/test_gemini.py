@@ -32,8 +32,8 @@ class ExtractPromptTest(unittest.TestCase):
         self.assertIn("exact_players", text)
 
     def test_model_allocation(self):
-        self.assertEqual(gemini.EXTRACT_MODEL, "gemini-3.5-flash")
-        self.assertEqual(gemini.RERANK_MODEL, "gemini-3.5-flash")
+        self.assertEqual(gemini.EXTRACT_MODEL, "gemini-4-hydrogen")
+        self.assertEqual(gemini.RERANK_MODEL, "gemini-4-hydrogen")
         self.assertEqual(gemini.RERANK_FAST_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.EXPLAIN_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.WEB_MODEL, "gemini-3.5-flash-lite")
@@ -43,7 +43,7 @@ class ExtractPromptTest(unittest.TestCase):
 
         client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
         client._types = NS(ThinkingLevel=NS(MINIMAL="minimal", LOW="low"))
-        self.assertEqual(client._thinking_level("gemini-3.5-flash"), "low")
+        self.assertEqual(client._thinking_level("gemini-4-hydrogen"), "low")
         self.assertEqual(client._thinking_level("gemini-3.5-flash-lite"), "minimal")
 
     def test_rerank_fast_flag_selects_fast_model_with_low_thinking(self):
@@ -226,7 +226,7 @@ class RerankParsingTest(unittest.TestCase):
 
         client._generate = fake_generate
         client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], players=2, max_time=45)
-        self.assertEqual(seen["model"], "gemini-3.5-flash")
+        self.assertEqual(seen["model"], "gemini-4-hydrogen")
         self.assertEqual(seen["timeout_seconds"], gemini.RERANK_TIMEOUT_SECONDS)
         self.assertEqual(seen["retry_attempts"], gemini.RERANK_RETRY_ATTEMPTS)
         self.assertIn("Selected filters: 2 players, up to 45 min", seen["prompt"])

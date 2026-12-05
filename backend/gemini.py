@@ -22,19 +22,19 @@ try:
 except ImportError:
     import limits
 
-EXTRACT_MODEL = "gemini-3.5-flash"
+EXTRACT_MODEL = "gemini-4-hydrogen"
 EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
 TIMEOUT_SECONDS = 35
-EXTRACT_MAX_TOKENS = 1024
+EXTRACT_MAX_TOKENS = 4096
 EXPLAIN_MAX_TOKENS = 1024
 PROFILE_MODEL = "gemini-3.5-flash-lite"
 PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
-RERANK_MODEL = "gemini-3.5-flash"
+RERANK_MODEL = "gemini-4-hydrogen"
 RERANK_FAST_MODEL = "gemini-3.5-flash-lite"
 RERANK_TIMEOUT_SECONDS = 20
-RERANK_MAX_TOKENS = 2048
+RERANK_MAX_TOKENS = 4096
 WEB_MODEL = "gemini-3.5-flash-lite"
 WEB_TIMEOUT_SECONDS = 8  # 벽시계 상한 (natural_search 가 건다)
 WEB_SDK_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부한다
@@ -76,6 +76,7 @@ class QueryIntent:
     avoid: tuple[str, ...] = ()
     year_min: int | None = None
     year_max: int | None = None
+    candidate_titles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,6 +182,8 @@ Rules:
 - keywords: proper nouns (franchise, designer, publisher, country) in their official English form
   (스타워즈 -> "Star Wars", 한국 -> "Korea"); still never put them in search_text.
 - terms: up to 3 concrete subject nouns in English (e.g. "animals", "zombies", "trains"), not mechanics.
+  Do NOT extract literal nouns from figurative or hyperbolic expressions (e.g. in "동물들도 이해하기 쉬운 게임" /
+  "so easy even animals can play", "animals" is hyperbole for extreme simplicity, NOT an animal theme or term).
 - needs_web: true only when the request depends on facts that game descriptions and general game
   knowledge do not hold: awards, designer nationality, a specific publisher, popularity in a specific
   country or community. False for genre, mood, audience and ranking requests.
@@ -206,6 +209,10 @@ Rules:
   - "after 2015" -> year_min: 2016, year_max: null
   - "1990s" / "90년대" -> year_min: 1990, year_max: 1999
   - "2010-2015" / "2010년에서 2015년 사이" -> year_min: 2010, year_max: 2015
+- candidate_titles: up to 10 official English BoardGameGeek titles of real, well-known published board games
+  that strongly satisfy the request (especially for mood, audience, genre, and thematic queries). Never invent
+  fake titles. Return an empty list [] when sort != "relevance" with empty search_text, when needs_web is true,
+  or when the premise is absurd/impossible.
 Allowed mechanics: {mechanics}
 Allowed themes: {themes}
 Allowed categories: {categories}
@@ -260,6 +267,14 @@ Rules:
   profile feature what the user wants to avoid.
 - Pay close attention to implicit situational and cultural context (who is playing, occasion, mood,
   and desired tension/simplicity).
+- For broad mood or audience queries without a complexity request, avoid ranking heavy multi-session
+  campaign games (weight >= 3.5) above accessible, iconic fits.
+- Prefer a well-rounded, diverse Top 5 across distinct gameplay styles rather than repeating 3-4
+  near-identical sub-mechanics (e.g. four bluffing games or four reflex games) when varied strong fits exist.
+- Never include two editions, foreign-language versions, or direct reimplementations of the same game.
+- When weak_match is true because of hyperbole (e.g. "so easy even animals can understand"), rank
+  fallbacks by the underlying practical intent (e.g. ultra-simple rules that fit Selected filters)
+  rather than literal word overlap.
 - When Selected filters are given, prefer games whose good_players includes the selected player count
   and whose playtime fits comfortably.
 - When multiple games fit equally well, prefer well-known, well-reviewed representative games.
@@ -360,6 +375,7 @@ def _intent_from_dict(data: dict) -> QueryIntent:
             avoid=_tags(data.get("avoid")),
             year_min=_opt_int(data.get("year_min")),
             year_max=_opt_int(data.get("year_max")),
+            candidate_titles=_tags(data.get("candidate_titles")),
         )
     except (TypeError, ValueError, AttributeError) as exc:
         raise GeminiError(f"Unexpected intent response: {exc}") from exc
@@ -462,6 +478,7 @@ class GoogleGeminiClient:
                 "avoid": _tag_array(),
                 "year_min": {"type": "INTEGER", "nullable": True},
                 "year_max": {"type": "INTEGER", "nullable": True},
+                "candidate_titles": _tag_array(),
             },
             "required": ["search_text"],
         }

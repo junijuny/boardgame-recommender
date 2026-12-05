@@ -1,6 +1,7 @@
 """Series keys: group versions, expansions and spin-offs of one game under one key."""
 import pickle
 import re
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -15,9 +16,24 @@ except ImportError:  # Docker image runs from backend/
 
 MIN_REVIEWS = 1000
 
+# BGG Family나 profile base_game 문자열이 대표 게임의 영문명과 다를 때 쓰는 이명 매핑
+BASE_GAME_ALIASES: dict[str, str] = {
+    "ganz schon clever": "that s pretty clever",
+    "the settlers of catan": "catan",
+    "settlers of catan": "catan",
+    "eat poop you cat": "telestrations",
+}
+
 
 def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", str(s).lower())).strip()
+
+
+def _ascii_norm(s: str) -> str:
+    """악센트·발음 구별 기호를 제거한 정규화 (예: 'Ganz schön clever' -> 'ganz schon clever')."""
+    text = unicodedata.normalize("NFKD", str(s))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return _norm(text)
 
 
 def _label(family: str) -> str:
@@ -29,37 +45,89 @@ def series_keys(
 ) -> np.ndarray:
     base_games = base_games or {}
     names = [_norm(n) for n in df["Name"]]
+    ascii_names = [_ascii_norm(n) for n in df["Name"]]
     ids = df["BGGId"].tolist()
     families = [f if isinstance(f, str) else "" for f in df["Family"]]
     reviews = df["NumUserRatings"].tolist()
     keys = np.empty(len(df), dtype=object)
 
+    # 괄호 출판사/디자이너 라벨('Two-player games (Kosmos)' 등)이 없는 순수 게임 시리즈 Family 판별:
+    # 해당 Family에서 가장 리뷰가 많은 대표 게임 이름에 family 라벨이 포함되면, 외국어판(예: Tajemnicze Domostwo)도 같은 시리즈로 묶는다.
+    family_top_idx: dict[str, int] = {}
+    for i, family in enumerate(families):
+        if family and " (" not in family:
+            prev = family_top_idx.get(family)
+            if prev is None or reviews[i] > reviews[prev]:
+                family_top_idx[family] = i
+
+    pure_series_families: set[str] = set()
+    for family, top_i in family_top_idx.items():
+        label = _label(family)
+        if label and f" {label}" in f" {names[top_i]}":
+            pure_series_families.add(family)
+
+    family_labels: set[str] = set()
     for i, (family, name) in enumerate(zip(families, names)):
         label = _label(family) if family else ""
-        if label and f" {label}" in f" {name}":
+        if label and (family in pure_series_families or f" {label}" in f" {name}"):
             keys[i] = "f:" + label
+            family_labels.add(label)
 
-    # Most-reviewed row per normalized name, among rows that can act as a base game.
-    base_row: dict[str, int] = {}
+    # 대표 게임 자체는 Family 열이 비어 있지만 파생작이 Family를 갖는 경우(예: Kingdomino vs Kingdomino Duel) 키를 통일한다.
+    # 단, 프로필에 명시적 base_game이 있으면 그쪽 연결을 우선한다.
     for i, name in enumerate(names):
-        if reviews[i] >= min_reviews and (name not in base_row or reviews[i] > reviews[base_row[name]]):
-            base_row[name] = i
+        if keys[i] is None and ids[i] not in base_games and name in family_labels:
+            keys[i] = "f:" + name
+
+    # Most-reviewed row per normalized name (and per colon-prefix), among rows that can act as a base game.
+    base_row: dict[str, int] = {}
+    prefix_row: dict[str, int] = {}
+    for i, (original, name, aname) in enumerate(zip(df["Name"], names, ascii_names)):
+        if reviews[i] < min_reviews:
+            continue
+        for form in (name, aname):
+            if form and (form not in base_row or reviews[i] > reviews[base_row[form]]):
+                base_row[form] = i
+        if ":" in original:
+            head = _ascii_norm(original.split(":", 1)[0])
+            if head and (head not in prefix_row or reviews[i] > reviews[prefix_row[head]]):
+                prefix_row[head] = i
+
+    profile_bases = {
+        BASE_GAME_ALIASES.get(_ascii_norm(b), _ascii_norm(b))
+        for b in base_games.values()
+        if _ascii_norm(b)
+    }
 
     for i, original in enumerate(df["Name"]):
         if keys[i] is not None:
             continue
+        from_profile = False
         if ids[i] in base_games:
-            base = _norm(base_games[ids[i]])
+            base = _ascii_norm(base_games[ids[i]])
+            from_profile = True
+        elif ascii_names[i] in BASE_GAME_ALIASES:
+            base = BASE_GAME_ALIASES[ascii_names[i]]
+            from_profile = True
         elif ":" in original:
-            base = _norm(original.split(":", 1)[0])
+            base = _ascii_norm(original.split(":", 1)[0])
         else:
             base = ""
+
+        base = BASE_GAME_ALIASES.get(base, base)
         j = base_row.get(base)
+        via_prefix = False
+        if j is None and base and (from_profile or base in profile_bases):
+            j = prefix_row.get(base)
+            via_prefix = j is not None
         if j is None or j == i:
-            keys[i] = "n:" + names[i]
+            if base and (from_profile or base in profile_bases):
+                keys[i] = "b:" + base
+            else:
+                keys[i] = "n:" + names[i]
             continue
         if keys[j] is None:
-            keys[j] = "n:" + names[j]
+            keys[j] = ("b:" + base) if via_prefix else ("n:" + names[j])
         keys[i] = keys[j]
     return keys
 

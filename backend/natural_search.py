@@ -28,6 +28,14 @@ MIN_RATING = 5.5
 # 리뷰가 적은 무명 게임은 설명글이 짧고 일반적이라("우주를 탐험하는 게임입니다") 짧은 질의와
 # 가장 가깝게 나와 대표 게임을 밀어낸다. 장르 화면과 같은 기준(리뷰 1,000개 이상)으로 후보를 제한
 MIN_REVIEWS = 1000
+POPULARITY_MODES = ("all", "mainstream", "hidden_gems")
+MAINSTREAM_MIN_REVIEWS = 5000
+HIDDEN_GEM_MIN_REVIEWS = 300
+HIDDEN_GEM_MAX_REVIEWS = 5000
+HIDDEN_GEM_MIN_RATING = 6.2
+MAX_CANDIDATE_TITLES = 12
+MAX_CANDIDATE_TITLE_CHARS = 80
+LLM_CANDIDATE_PIN_MAX = 10
 # "가장 유명한/평점 높은/최신" 질의는 설명글 유사도가 아니라 이 열의 값 순으로 고른다
 SORT_COLUMNS = {"popularity": "NumUserRatings", "rating": "BayesAvgRating", "newest": "YearPublished"}
 # 순위 질의에 장르 묘사도 있으면("가장 유명한 우주 게임") 임베딩 상위 이 개수 안에서만 정렬
@@ -53,7 +61,7 @@ PROFILE_DOC_VERSION = 1
 # 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
 SHORTLIST_SIZE = 25
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
-RERANK_WALL_SECONDS = 12
+RERANK_WALL_SECONDS = 15
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
 WEB_WALL_SECONDS = gemini.WEB_TIMEOUT_SECONDS
 # 웹 근거 id 가 이 개수 이상 필터를 통과하면 필수 조건, 미만이면 태그 하나로 쓴다
@@ -87,6 +95,7 @@ class NaturalResult:
     weak_match: bool
     shortlist_ids: list[int]
     web: dict | None = None
+    filters: dict | None = None
 
 
 @dataclass
@@ -218,6 +227,170 @@ def _clean_words(words, limit: int = MAX_WORDS) -> tuple[str, ...]:
     return tuple(out[:limit])
 
 
+def _clean_candidate_titles(titles) -> tuple[str, ...]:
+    """Reverse-RAG 후보 게임 제목 정리: 비어 있거나 한글 포함·너무 긴 값 제외, 중복 제거."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for title in titles:
+        text = str(title).strip()
+        if not text or len(text) > MAX_CANDIDATE_TITLE_CHARS or _HANGUL.search(text):
+            continue
+        low = text.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(text)
+    return tuple(out[:MAX_CANDIDATE_TITLES])
+
+
+_CANDIDATE_ALIASES = {
+    "settlers of catan": "catan",
+    "the settlers of catan": "catan",
+    "clue": "cluedo",
+    "incan gold": "diamant",
+    "liars dice": "perudo",
+    "avalon": "the resistance avalon",
+    "werewolf": "ultimate werewolf",
+    "one night werewolf": "one night ultimate werewolf",
+}
+_title_exact: dict[str, int] | None = None
+_title_base: dict[str, int] | None = None
+
+
+def _build_title_index() -> tuple[dict[str, int], dict[str, int]]:
+    """Reverse-RAG 후보 제목을 BGGId로 매핑하는 이름 인덱스 (리뷰 수 많은 판본 우선)."""
+    global _title_exact, _title_base
+    if _title_exact is None or _title_base is None:
+        exact: dict[str, int] = {}
+        base: dict[str, int] = {}
+        order = np.argsort(-eng.df["NumUserRatings"].to_numpy(dtype=float), kind="stable")
+        ids = eng.df["BGGId"].to_numpy()
+        names = eng.df["Name"].tolist()
+        for idx in order:
+            bid = int(ids[idx])
+            raw_name = str(names[idx])
+            norm = web_search._web_norm(raw_name)
+            if norm and norm not in exact:
+                exact[norm] = bid
+            head = web_search._web_norm(raw_name.split(":", 1)[0])
+            if head and head not in base:
+                base[head] = bid
+        _title_exact, _title_base = exact, base
+    return _title_exact, _title_base
+
+
+def _match_candidate_ids(titles) -> list[int]:
+    """LLM이 제안한 후보 게임 제목 목록을 DB에 실존하는 BGGId 순서 목록으로 변환한다."""
+    if not titles:
+        return []
+    exact, base = _build_title_index()
+    out: list[int] = []
+    seen: set[int] = set()
+    for title in titles:
+        norm = web_search._web_norm(title)
+        norm = _CANDIDATE_ALIASES.get(norm, norm)
+        bid = exact.get(norm)
+        if bid is None and norm.startswith("the "):
+            bid = exact.get(norm[4:])
+        if bid is None and norm:
+            bid = exact.get(f"the {norm}")
+        if bid is None:
+            head = web_search._web_norm(str(title).split(":", 1)[0])
+            head = _CANDIDATE_ALIASES.get(head, head)
+            bid = exact.get(head) or base.get(head)
+        if bid is not None and bid not in seen:
+            seen.add(bid)
+            out.append(bid)
+    return out
+
+
+EDITABLE_FILTER_KEYS = (
+    "include_mechanics",
+    "exclude_mechanics",
+    "include_themes",
+    "exclude_themes",
+    "categories",
+    "weight_min",
+    "weight_max",
+    "age_max",
+    "year_min",
+    "year_max",
+    "low_text",
+    "exact_players",
+)
+
+
+def serialize_filters(intent: gemini.QueryIntent) -> dict:
+    """프론트엔드 조건 칩에 표시·편집할 수 있는 구조화 필터 dict를 반환한다."""
+    return {
+        "include_mechanics": list(intent.include_mechanics),
+        "exclude_mechanics": list(intent.exclude_mechanics),
+        "include_themes": list(intent.include_themes),
+        "exclude_themes": list(intent.exclude_themes),
+        "categories": list(intent.categories),
+        "weight_min": intent.weight_min,
+        "weight_max": intent.weight_max,
+        "age_max": intent.age_max,
+        "year_min": intent.year_min,
+        "year_max": intent.year_max,
+        "low_text": bool(intent.low_text),
+        "exact_players": bool(intent.exact_players),
+    }
+
+
+def apply_filter_overrides(intent: gemini.QueryIntent, overrides: dict | None, raw_query: str) -> gemini.QueryIntent:
+    """사용자가 편집한 조건 칩(filter_overrides)을 기존 QueryIntent 위에 덮어쓰고 재검증한다."""
+    if not overrides:
+        return intent
+    data = {
+        "search_text": intent.search_text,
+        "include_mechanics": intent.include_mechanics,
+        "exclude_mechanics": intent.exclude_mechanics,
+        "include_themes": intent.include_themes,
+        "exclude_themes": intent.exclude_themes,
+        "weight_min": intent.weight_min,
+        "weight_max": intent.weight_max,
+        "sort": intent.sort,
+        "age_max": intent.age_max,
+        "categories": intent.categories,
+        "low_text": intent.low_text,
+        "keywords": intent.keywords,
+        "terms": intent.terms,
+        "needs_web": intent.needs_web,
+        "web_query": intent.web_query,
+        "exact_players": intent.exact_players,
+        "avoid": intent.avoid,
+        "year_min": intent.year_min,
+        "year_max": intent.year_max,
+        "candidate_titles": intent.candidate_titles,
+    }
+    for key in EDITABLE_FILTER_KEYS:
+        if key not in overrides:
+            continue
+        val = overrides[key]
+        if key in ("include_mechanics", "exclude_mechanics", "include_themes", "exclude_themes", "categories"):
+            data[key] = tuple(str(v) for v in (val or ()))
+        elif key in ("low_text", "exact_players"):
+            data[key] = bool(val)
+        elif key in ("weight_min", "weight_max", "age_max"):
+            data[key] = None if val is None else float(val)
+        elif key in ("year_min", "year_max"):
+            data[key] = None if val is None else int(val)
+    return sanitize_intent(gemini.QueryIntent(**data), raw_query)
+
+
+def _override_fingerprint(overrides: dict | None) -> tuple:
+    if not overrides:
+        return ()
+    parts = []
+    for key in EDITABLE_FILTER_KEYS:
+        if key in overrides:
+            val = overrides[key]
+            if isinstance(val, list):
+                val = tuple(val)
+            parts.append((key, val))
+    return tuple(parts)
+
+
 MAX_WEB_QUERY_CHARS = 120
 
 
@@ -270,6 +443,7 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
         avoid=_clean_words(intent.avoid, limit=MAX_AVOID),
         year_min=y_min,
         year_max=y_max,
+        candidate_titles=_clean_candidate_titles(intent.candidate_titles),
     )
 
 
@@ -338,12 +512,13 @@ def _get_text_lower() -> pd.Series:
 
 
 def warm_caches() -> None:
-    """첫 자연어 검색에서 지연이 생기지 않도록 TF-IDF와 소문자 설명글 캐시를 미리 적재한다."""
+    """첫 자연어 검색에서 지연이 생기지 않도록 TF-IDF와 소문자 설명글·제목 캐시를 미리 적재한다."""
     try:
         eng._get_tfidf_matrix()
     except ImportError:
         pass
     _get_text_lower()
+    _build_title_index()
 
 
 def _whole_word(text: pd.Series, word: str) -> np.ndarray:
@@ -455,6 +630,9 @@ def natural_search(
     top_n: int = 5,
     allow_web: bool = True,
     min_time: int = 0,
+    popularity_mode: str = "all",
+    filter_overrides: dict | None = None,
+    skip_rerank: bool = False,
 ) -> NaturalResult:
     """플레이 시간은 양 끝을 포함한 구간 [min_time, max_time] (분). min_time을 생략하면 max_time 이하 전체,
     max_time이 None이면 min_time 이상 전체"""
@@ -463,13 +641,24 @@ def natural_search(
     if client is None or index is None:
         raise RuntimeError("Natural language search is not available")
 
+    mode = popularity_mode if popularity_mode in POPULARITY_MODES else "all"
     intent = _get_intent(client, query)
+    if filter_overrides:
+        intent = apply_filter_overrides(intent, filter_overrides, query)
+    active_filters = serialize_filters(intent)
     sort_column = SORT_COLUMNS.get(intent.sort)
     has_negation = bool(intent.exclude_mechanics or intent.exclude_themes or intent.avoid)
 
     df = eng.df
-    mask = eng._condition_mask(players, max_time, MIN_RATING, min_time).to_numpy() & index.present
-    mask &= df["NumUserRatings"].to_numpy() >= MIN_REVIEWS
+    min_rating = HIDDEN_GEM_MIN_RATING if mode == "hidden_gems" else MIN_RATING
+    mask = eng._condition_mask(players, max_time, min_rating, min_time).to_numpy() & index.present
+    reviews_arr = df["NumUserRatings"].to_numpy()
+    if mode == "mainstream":
+        mask &= reviews_arr >= MAINSTREAM_MIN_REVIEWS
+    elif mode == "hidden_gems":
+        mask &= (reviews_arr >= HIDDEN_GEM_MIN_REVIEWS) & (reviews_arr <= HIDDEN_GEM_MAX_REVIEWS)
+    else:
+        mask &= reviews_arr >= MIN_REVIEWS
     if exclude_ids:
         mask &= eng.exclude_mask(exclude_ids).to_numpy()
     weight = df["GameWeight"].to_numpy(dtype=float)
@@ -496,7 +685,7 @@ def natural_search(
 
     cand_idx = np.flatnonzero(mask)
     if len(cand_idx) == 0:
-        return _empty_result()
+        return _empty_result(active_filters)
 
     # 웹 근거 결과는 이 응답에만 쓰고 캐시·로그에 남기지 않는다 (Gemini API 추가 약관)
     # 웹 검색과 질의 임베딩은 서로 독립이므로 병렬로 실행해 전체 지연을 줄인다
@@ -531,7 +720,7 @@ def natural_search(
             if sort_column or len(set(series.KEYS[cand_idx[keep]])) >= META_HARD_MIN:
                 cand_idx = cand_idx[keep]
                 if len(cand_idx) == 0:
-                    return _empty_result()
+                    return _empty_result(active_filters)
             elif keep.any():
                 meta_pin = keep
 
@@ -599,7 +788,7 @@ def natural_search(
             # "가장 유명한 협력 게임": 태그가 하나라도 있는 게임 안에서만 순위를 매긴다
             keep = tag_hits > 0
             if not keep.any():
-                return _empty_result()
+                return _empty_result(active_filters)
             cand_idx, tag_hits, weighted_hits = cand_idx[keep], tag_hits[keep], weighted_hits[keep]
             matched = {k: v[keep] for k, v in matched.items()}
         tag_ratio = weighted_hits / max(tag_weight_total, 1e-6)
@@ -653,19 +842,28 @@ def natural_search(
             + SOFT_WEIGHT * _soft_score(cand_idx, players, intent)
         )
         # 같은 시리즈(확장·버전·외전)는 한 게임만 남기고 다양화한다
-        ordered = group_series(cand_idx, score, tag_hits, "NumUserRatings")
+        prefer_col = "BayesAvgRating" if mode == "hidden_gems" else "NumUserRatings"
+        ordered = group_series(cand_idx, score, tag_hits, prefer_col)
         pin = web_tag if (web_tag is not None and web_tag.any()) else meta_pin
         if pin is not None and pin.any():
             # 웹 또는 소수 메타데이터가 확인한 대표 게임은 점수가 낮아도 재정렬 후보에 보이도록 맨 앞에 둔다
             front = pin[ordered]
             ordered = np.concatenate([ordered[front], ordered[~front]])
-        shortlist = ordered[:SHORTLIST_SIZE]
-        result = _get_rerank(
-            query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
-            web_ids=web_ids, use_cache=not use_web, min_time=min_time,
-            fast=_use_fast_rerank(intent),
-        )
-        if result is None:  # 재정렬 실패 -> 기존 순서
+        shortlist = _build_shortlist(ordered, cand_idx, intent.candidate_titles, pin)
+        if skip_rerank:
+            result = None
+        else:
+            result = _get_rerank(
+                query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
+                web_ids=web_ids, use_cache=not use_web, min_time=min_time,
+                fast=_use_fast_rerank(intent),
+                cache_extra=(
+                    ()
+                    if mode == "all" and not filter_overrides
+                    else (mode, _override_fingerprint(filter_overrides))
+                ),
+            )
+        if result is None:  # 재정렬 생략 또는 실패 -> 기존 순서
             picked = ordered[eng.diversify(cand_idx[ordered], score[ordered], top_n)]
         else:
             picked, padded = _compose_page(result.ranked_ids, ordered, cand_idx, top_n)
@@ -692,11 +890,62 @@ def natural_search(
         record["SortedBy"] = intent.sort
         results.append(record)
     shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[cand_idx[shortlist]]]
-    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info)
+    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info, active_filters)
 
 
-def _empty_result() -> NaturalResult:
-    return NaturalResult([], None, False, [], None)
+def _build_shortlist(
+    ordered: np.ndarray,
+    cand_idx: np.ndarray,
+    candidate_titles: tuple[str, ...],
+    pin: np.ndarray | None,
+) -> np.ndarray:
+    """Reverse-RAG 후보 합집합: DB 하드 필터를 통과한 LLM 제안 후보(최대 LLM_CANDIDATE_PIN_MAX개)와
+    임베딩·점수 상위 후보(ordered)를 합쳐 SHORTLIST_SIZE개의 재순위 후보를 만든다."""
+    llm_ids = _match_candidate_ids(candidate_titles)
+    if not llm_ids or len(ordered) == 0:
+        return ordered[:SHORTLIST_SIZE]
+
+    bgg_arr = eng.df["BGGId"].to_numpy()[cand_idx]
+    id_to_pos = {int(b): pos for pos, b in enumerate(bgg_arr)}
+    cand_keys = series.KEYS[cand_idx]
+    key_to_rep = {cand_keys[int(pos)]: int(pos) for pos in ordered}
+
+    # 웹·메타데이터 핀이 걸린 항목은 최우선 유지
+    pinned_positions: list[int] = []
+    seen_pos: set[int] = set()
+    if pin is not None and pin.any():
+        for pos in ordered:
+            p = int(pos)
+            if pin[p] and p not in seen_pos:
+                pinned_positions.append(p)
+                seen_pos.add(p)
+
+    # DB 하드 필터를 통과한 LLM 후보를 시리즈 대표 위치로 변환해 추가
+    llm_positions: list[int] = []
+    for bid in llm_ids:
+        pos = id_to_pos.get(bid)
+        if pos is None:
+            continue
+        rep = key_to_rep.get(cand_keys[pos], pos)
+        if rep not in seen_pos:
+            llm_positions.append(rep)
+            seen_pos.add(rep)
+            if len(llm_positions) >= LLM_CANDIDATE_PIN_MAX:
+                break
+
+    combined = pinned_positions + llm_positions
+    for pos in ordered:
+        if len(combined) >= SHORTLIST_SIZE:
+            break
+        p = int(pos)
+        if p not in seen_pos:
+            combined.append(p)
+            seen_pos.add(p)
+    return np.array(combined[:SHORTLIST_SIZE], dtype=int)
+
+
+def _empty_result(filters: dict | None = None) -> NaturalResult:
+    return NaturalResult([], None, False, [], None, filters)
 
 
 def _collect_web_lookup(future: concurrent.futures.Future, deadline: float):
@@ -725,13 +974,14 @@ def _use_fast_rerank(intent: gemini.QueryIntent) -> bool:
 def _get_rerank(
     query: str, players: int, max_time: int | None, rows: np.ndarray, refresh: bool,
     web_ids: frozenset[int] = frozenset(), use_cache: bool = True, min_time: int = 0,
-    fast: bool = False,
+    fast: bool = False, cache_extra: tuple = (),
 ):
     """캐시된 재정렬 결과 또는 새 호출. 실패·시간 초과면 None (캐시하지 않는다).
     첫 페이지(exclude_ids 없음)만 저장하고, 새로고침은 저장된 결과를 재사용한다.
     웹 검색 질의는 캐시를 읽지도 쓰지도 않는다 (근거 결과 저장 금지).
-    캐시 키에 시간 구간 전체가 들어가야 다른 구간의 후보 순서를 재사용하지 않는다."""
-    key = (query.strip().lower(), players, min_time, max_time)
+    캐시 키에 시간 구간 전체와 인기도·필터 오버라이드가 들어가야 다른 조건의 후보 순서를 재사용하지 않는다."""
+    base_key = (query.strip().lower(), players, min_time, max_time)
+    key = base_key if not cache_extra else (*base_key, cache_extra)
     if use_cache:
         cached = _rerank_cache.get(key)
         if cached is not None:

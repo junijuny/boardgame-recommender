@@ -142,6 +142,9 @@ class NaturalSearchRequest(BaseModel):
     min_time: int = 0
     max_time: int | None = None
     exclude_ids: list[int] = Field(default_factory=list)
+    popularity_mode: Literal["all", "mainstream", "hidden_gems"] = "all"
+    filter_overrides: dict | None = None
+    skip_rerank: bool = False
 
 
 MAX_NATURAL_QUERY_LENGTH = 300
@@ -355,12 +358,13 @@ def search_natural(body: NaturalSearchRequest, request: Request):
         suggested_game, redirect_to_game = None, False
 
     # "games like Catan" 등 명시적 유사 게임 패턴이면 Gemini 호출 없이 By game 전환을 안내
-    if redirect_to_game and not body.exclude_ids:
+    if redirect_to_game and not body.exclude_ids and body.filter_overrides is None and body.popularity_mode == "all":
         return {
             "games": [],
             "interpretation": None,
             "weak_match": False,
             "web": None,
+            "filters": None,
             "suggested_game": suggested_game,
             "redirect_to_game": True,
         }
@@ -373,6 +377,9 @@ def search_natural(body: NaturalSearchRequest, request: Request):
             max_time=body.max_time,
             exclude_ids=body.exclude_ids,
             top_n=5,
+            popularity_mode=body.popularity_mode,
+            filter_overrides=body.filter_overrides,
+            skip_rerank=body.skip_rerank,
         )
     except gemini.GeminiError:
         raise HTTPException(
@@ -391,6 +398,7 @@ def search_natural(body: NaturalSearchRequest, request: Request):
         "interpretation": result.interpretation,
         "weak_match": result.weak_match,
         "web": result.web,
+        "filters": result.filters,
         "suggested_game": suggested_game,
         "redirect_to_game": False,
     }

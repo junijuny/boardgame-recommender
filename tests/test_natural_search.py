@@ -1109,5 +1109,87 @@ class YearFilterAndRoutingTest(unittest.TestCase):
         self.assertEqual(self.fake.rerank_fast_flags[-1], False)
 
 
+class ReverseRagAndEditableFiltersTest(unittest.TestCase):
+    """Reverse-RAG 후보 합집합, 인기도 모드, 편집 가능한 필터 오버라이드·즉시 재정렬 검증."""
+
+    def setUp(self):
+        self._client = gemini._client
+        self._index = ns._index
+        ns.clear_caches()
+        e0 = np.zeros(8, dtype=np.float32)
+        e0[0] = 1.0
+        self.fake = FakeGeminiClient(query_vector=e0)
+        set_client(self.fake)
+        ns.set_index(make_index(idx_of("Pandemic")))
+
+    def tearDown(self):
+        gemini._client = self._client
+        ns._index = self._index
+        ns.clear_caches()
+
+    def test_reverse_rag_unions_valid_llm_candidates_and_filters_invalid_ones(self):
+        # 1) 임베딩 25위 밖 게임(deep[40])을 LLM 후보로 제안하면 DB 하드 필터 통과 시 shortlist에 합류
+        old = ns.SHORTLIST_SIZE
+        ns.SHORTLIST_SIZE = 60
+        try:
+            self.fake.intent = QueryIntent("family puzzle game")
+            deep = search_full("family puzzle", 4, 60).shortlist_ids
+        finally:
+            ns.SHORTLIST_SIZE = old
+        ns.clear_caches()
+        target_id = deep[40]
+        target_name = str(eng.df.loc[eng.df["BGGId"] == target_id, "Name"].iloc[0])
+
+        # 2) 조건 위반 게임(2인 전용 Patchwork는 4인 불가, 긴 게임 Twilight Struggle은 60분 초과)과 존재하지 않는 가짜 제목 포함
+        self.fake.intent = QueryIntent(
+            "family puzzle game",
+            candidate_titles=(target_name, "Patchwork", "Twilight Struggle", "Totally Fake Game XYZ"),
+        )
+        res = search_full("family puzzle", 4, 60)
+        self.assertIn(target_id, res.shortlist_ids)
+        patchwork_id = int(eng.df.loc[idx_of("Patchwork"), "BGGId"])
+        twilight_id = int(eng.df.loc[idx_of("Twilight Struggle"), "BGGId"])
+        self.assertNotIn(patchwork_id, res.shortlist_ids)
+        self.assertNotIn(twilight_id, res.shortlist_ids)
+
+    def test_popularity_modes_enforce_review_and_rating_bounds(self):
+        self.fake.intent = QueryIntent("strategy game")
+        mainstream = search_full("strategy", 4, 120, popularity_mode="mainstream")
+        self.assertEqual(len(mainstream.games), 5)
+        self.assertTrue(all(g["NumUserRatings"] >= ns.MAINSTREAM_MIN_REVIEWS for g in mainstream.games))
+
+        gems = search_full("strategy", 4, 120, popularity_mode="hidden_gems")
+        self.assertEqual(len(gems.games), 5)
+        for g in gems.games:
+            self.assertGreaterEqual(g["NumUserRatings"], ns.HIDDEN_GEM_MIN_REVIEWS)
+            self.assertLessEqual(g["NumUserRatings"], ns.HIDDEN_GEM_MAX_REVIEWS)
+            self.assertGreaterEqual(g["BayesAvgRating"], ns.HIDDEN_GEM_MIN_RATING)
+
+    def test_filter_overrides_and_skip_rerank_reuse_cached_intent_without_rerank(self):
+        self.fake.intent = QueryIntent(
+            "co-op game",
+            include_mechanics=("Cooperative Game",),
+            exclude_mechanics=("Dice Rolling",),
+            weight_max=2.5,
+        )
+        first = search_full("co-op game", 4, 60)
+        self.assertEqual(first.filters["exclude_mechanics"], ["Dice Rolling"])
+        self.assertEqual(first.filters["weight_max"], 2.5)
+        self.fake.calls.clear()
+
+        refined = search_full(
+            "co-op game",
+            4,
+            60,
+            filter_overrides={"exclude_mechanics": [], "weight_max": None},
+            skip_rerank=True,
+        )
+        self.assertEqual(len(refined.games), 5)
+        self.assertEqual(refined.filters["exclude_mechanics"], [])
+        self.assertIsNone(refined.filters["weight_max"])
+        # 캐시된 intent·벡터 재사용 + skip_rerank로 Gemini 호출 0회
+        self.assertEqual(self.fake.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

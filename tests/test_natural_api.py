@@ -62,11 +62,12 @@ class NaturalApiTest(unittest.TestCase):
         body = r.json()
         self.assertEqual(
             set(body),
-            {"games", "interpretation", "weak_match", "web", "suggested_game", "redirect_to_game"},
+            {"games", "interpretation", "weak_match", "web", "filters", "suggested_game", "redirect_to_game"},
         )
         self.assertEqual(body["interpretation"], "Read as: fake.")
         self.assertIs(body["weak_match"], False)
         self.assertIsNone(body["web"])
+        self.assertEqual(body["filters"]["include_mechanics"], ["Cooperative Game"])
         self.assertIsNone(body["suggested_game"])
         self.assertIs(body["redirect_to_game"], False)
 
@@ -163,6 +164,30 @@ class NaturalApiTest(unittest.TestCase):
         set_client(None)
         r = client.post("/recommend", json={"game_name": "Catan", "players": 4, "max_time": 120})
         self.assertEqual(r.status_code, 200)
+
+    def test_popularity_mode_and_filter_overrides_skip_rerank(self):
+        r1 = client.post("/search/natural", json={**BODY, "popularity_mode": "mainstream"})
+        self.assertEqual(r1.status_code, 200)
+        self.assertTrue(all(g["NumUserRatings"] >= ns.MAINSTREAM_MIN_REVIEWS for g in r1.json()["games"]))
+
+        r2 = client.post(
+            "/search/natural",
+            json={
+                **BODY,
+                "popularity_mode": "hidden_gems",
+                "filter_overrides": {"include_mechanics": []},
+                "skip_rerank": True,
+            },
+        )
+        self.assertEqual(r2.status_code, 200)
+        body2 = r2.json()
+        self.assertEqual(body2["filters"]["include_mechanics"], [])
+        for g in body2["games"]:
+            self.assertGreaterEqual(g["NumUserRatings"], ns.HIDDEN_GEM_MIN_REVIEWS)
+            self.assertLessEqual(g["NumUserRatings"], ns.HIDDEN_GEM_MAX_REVIEWS)
+            self.assertGreaterEqual(g["BayesAvgRating"], ns.HIDDEN_GEM_MIN_RATING)
+        # skip_rerank=True 요청에서는 rerank가 호출되지 않는다 (첫 요청 r1의 1회만 존재)
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "rerank"]), 1)
 
 
 if __name__ == "__main__":
