@@ -84,12 +84,12 @@ flowchart LR
 ### 6. 시리즈 묶기 & Reverse-RAG 후보 합집합
 
 - 같은 시리즈(확장·버전·외전·외국어판·리임플리멘테이션)는 대표 한 게임만 남김 (태그 일치가 많은 것, 같으면 리뷰 수·숨은 명작 모드에서는 평점이 높은 것). `backend/series.py`는 출판사·디자이너 괄호 라벨이 없는 순수 게임 시리즈 `Family` 전체(예: `Mysterium`↔`Tajemnicze Domostwo`), 대표 게임과 `Family` 키 통일(`Kingdomino`↔`Kingdomino Duel`), 악센트·접두사·이명 매핑(`Twice as Clever!`↔`That's Pretty Clever!`, `Eat Poop You Cat`↔`Telestrations`, `Brass: Lancashire`↔`Brass: Birmingham`)까지 통합함
-- **Reverse-RAG 후보 합집합(`_build_shortlist`)**: 1단계에서 LLM이 제안한 `candidate_titles` 중 DB에 실존하고 **모든 하드 필터를 통과한 게임**(최대 10개)을 시리즈 대표로 변환해, 임베딩·점수 상위 후보와 합집합으로 총 25개(`SHORTLIST_SIZE`)의 재순위 후보를 구성함. 웹 또는 소수 메타데이터가 확인한 대표 게임은 최우선 고정
+- **Reverse-RAG 후보 합집합(`_build_shortlist`)**: 1단계에서 LLM이 제안한 `candidate_titles` 중 DB에 실존하고 **모든 하드 필터를 통과한 게임**(최대 10개)을 시리즈 대표로 변환해, 임베딩·점수 상위 후보와 합집합으로 총 18개(`SHORTLIST_SIZE`)의 재순위 후보를 구성함. 웹 또는 소수 메타데이터가 확인한 대표 게임은 최우선 고정
 
 ### 7. Gemini 재순위 (스마트 라우팅 & 즉시 재정렬)
 
-- 점수·Reverse-RAG 합집합 상위 후보 25개(`SHORTLIST_SIZE`)와 선택된 인원·시간(`Selected filters`)을 Gemini(`ThinkingLevel.LOW`, `RERANK_MAX_TOKENS=4096`)에 넘겨 질문에 맞는 순서로 다시 정하고, 질문 해석 한 줄(`interpretation`, "Read as: ...")과 약한 일치 여부(`weak_match`)를 함께 돌려줌. 프롬프트에 메커니즘 다양성, 일반 분위기 질의의 헤비 캠페인(`weight >= 3.5`) 상단 노출 방지, 이명·외국어판 중복 금지, 과장 표현 `weak_match` 의도 우선 규칙이 포함됨. 재순위 결과 뒤에 기존 순서를 이어 붙여 시리즈당 1개로 5개를 채움
-- **스마트 라우팅**: 구체적 메커니즘·테마·키워드가 있고 자유 형식 제외(`avoid`)가 없는 질의(장르·시리즈·외부)는 `gemini-3.5-flash-lite`로 빠르게(~1초) 재순위하고, 추상적 대상·분위기·부정어 질의(audience·mood 등)는 `gemini-4-hydrogen`을 사용해 정밀도와 다양성을 확보함
+- 점수·Reverse-RAG 합집합 상위 후보 18개(`SHORTLIST_SIZE`)와 선택된 인원·시간(`Selected filters`)을 Gemini(`RERANK_MAX_TOKENS=4096`)에 넘겨 질문에 맞는 순서로 다시 정하고, 질문 해석 한 줄(`interpretation`, "Read as: ...")과 약한 일치 여부(`weak_match`)를 함께 돌려줌. 프롬프트 정적 규칙은 `system_instruction`으로 분리해 Implicit Context Caching을 활용하며, `rerank_facts`는 `None`·빈 배열 필드를 생략해 무손실 압축함. 프롬프트에 메커니즘 다양성, 일반 분위기 질의의 헤비 캠페인(`weight >= 3.5`) 상단 노출 방지, 이명·외국어판 중복 금지, 과장 표현 `weak_match` 의도 우선 규칙이 포함됨. 재순위 결과 뒤에 기존 순서를 이어 붙여 시리즈당 1개로 5개를 채움
+- **스마트 라우팅**: 자유 형식 제외(`avoid`)가 없는 질의 중 구체적 메커니즘·테마·키워드가 있거나 1단계 `gemini-4-hydrogen` Reverse-RAG 후보가 DB에 3개 이상(`RERANK_CANDIDATE_FAST_MIN`) 매칭되는 질의는 `gemini-3.5-flash-lite`(`MINIMAL`)로 빠르게(~0.8초) 재순위함. 자유 부정어(`avoid`)가 포함되거나 후보 매칭이 부족한 까다로운 질의만 `gemini-3.8-flash`(`LOW`)로 에스컬레이션해 정밀도와 다양성을 지킴
 - **즉시 재정렬(`skip_rerank: true`)**: 사용자가 조건 칩을 끄거나 인기도 토글을 바꿀 때는 캐시된 의도·임베딩 벡터를 재사용하고 재순위를 생략해 추가 LLM 호출 없이(~50ms) MMR 로컬 재정렬 결과를 반환함. 원래 조건으로 `Reset filters`하거나 최초 인기도 모드로 되돌릴 때는 `skip_rerank: false`로 캐시된 재순위 결과를 그대로 복원함
 - 재순위 호출이 15초(`RERANK_WALL_SECONDS`) 안에 끝나지 않거나 실패하면 건너뛰고, 이때만 기존 점수 순서에서 MMR(다양성 재정렬)로 5개를 고름
 - 결과는 질의·인원·시간 구간·인기도 모드·필터 오버라이드별로 캐시해 "Refresh"와 원복 시 다시 호출하지 않음
@@ -163,10 +163,12 @@ uv run --env-file .env python -m backend.build_profile_embeddings
 
 ## 7. 검색 품질 평가
 
-질의 40개(`data/natural_eval_queries.json`, 정답 `good` / 오답 `bad` 게임 id 포함)로 hit@5, precision@5, recall@25, 시리즈 중복, bad 비율을 측정함.
+질의 40개(`data/natural_eval_queries.json`, 정답 `good` / 오답 `bad` 게임 id 포함)로 hit@5, precision@5, recall@N, 시리즈 중복, bad 비율, 단계별 지연 시간(mean/p50/p95) 및 토큰 사용량을 측정함.
 
 ```bash
 uv run --env-file .env python -m backend.evaluate_natural --label <이름>
+# 디스크 캐시 없이 실호출 지연 시간까지 함께 재려면
+uv run --env-file .env python -m backend.evaluate_natural --label <이름> --no-cache
 ```
 
 - 결과는 `data/natural_eval_results/<이름>.json`에 저장되고 표가 출력됨
@@ -191,6 +193,6 @@ uv run --env-file .env python -m backend.evaluate_natural --label <이름>
 
 - 5단계: 전체 Hit@5 0.97 → **1.00**, Precision@5 0.53 → **0.58**, Recall@25 0.64 → **0.66**, `no_answer` 약한 일치 0.83 → **1.00** (정상 질의 오탐 0). 시리즈 중복률 0, 나쁜 게임 비율 0 유지
 - 2인 순위 질의(`Most popular two-player game`) Precision@5 0.60 → 1.00 / Recall@25 0.30 → 0.90, `"할머니, 할아버지"` Precision@5 0.20 → 1.00, `"A pirate-themed game"` Hit@5 0.00 → 1.00 개선
-- `SHORTLIST_SIZE` 25 유지. 현재 운영 모델은 의도 추출·추상 재순위에 `gemini-4-hydrogen`(`LOW`), 경량 재순위·이유·웹 검색에 `gemini-3.5-flash-lite`를 사용하며 `RERANK_WALL_SECONDS`는 15초로 설정
+- `SHORTLIST_SIZE` 18. 현재 운영 모델은 의도 추출(Reverse-RAG 포함)에 `gemini-4-hydrogen`(`LOW`), 일반 재순위·이유·웹 검색에 `gemini-3.5-flash-lite`(`MINIMAL`), 자유 부정어(`avoid`)·소수 후보 에스컬레이션 재순위에 `gemini-3.8-flash`(`LOW`)를 사용하며 `RERANK_WALL_SECONDS`는 15초로 설정 (40개 질의 벤치마크 기준 Hit@5 **1.00**, Precision@5 **0.62**, `no_answer` **1.00**, `dup`/`bad` **0.00**, 재순위 평균 **3.04초 → 0.96초** 단축)
 
 설계 배경은 [superpowers/specs/2026-11-15-natural-search-accuracy-design.md](superpowers/specs/2026-11-15-natural-search-accuracy-design.md) 참고.

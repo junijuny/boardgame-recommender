@@ -23,6 +23,7 @@ except ImportError:
     import limits
 
 EXTRACT_MODEL = "gemini-4-hydrogen"
+EXTRACT_THINKING_LEVEL = "LOW"
 EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
@@ -31,8 +32,10 @@ EXTRACT_MAX_TOKENS = 4096
 EXPLAIN_MAX_TOKENS = 1024
 PROFILE_MODEL = "gemini-3.5-flash-lite"
 PROFILE_MAX_TOKENS = 4096  # 게임 10개 x (약 120단어 + 목록)
-RERANK_MODEL = "gemini-4-hydrogen"
+RERANK_MODEL = "gemini-3.8-flash"
 RERANK_FAST_MODEL = "gemini-3.5-flash-lite"
+RERANK_THINKING_LEVEL = "LOW"
+RERANK_FAST_THINKING_LEVEL = "MINIMAL"
 RERANK_TIMEOUT_SECONDS = 20
 RERANK_MAX_TOKENS = 4096
 WEB_MODEL = "gemini-3.5-flash-lite"
@@ -216,7 +219,6 @@ Rules:
 Allowed mechanics: {mechanics}
 Allowed themes: {themes}
 Allowed categories: {categories}
-Request: {query}
 """
 
 EXPLAIN_PROMPT = """You write short reasons why recommended board games fit.
@@ -280,9 +282,6 @@ Rules:
 - When multiple games fit equally well, prefer well-known, well-reviewed representative games.
 - web_mentioned, when present, only means the game was mentioned on the web for this request; it is a
   weak hint, not proof of fit, and takes priority over profile designer metadata when both appear.
-Request: {query}
-Selected filters: {filters}
-Games: {games}
 """
 
 WEB_PROMPT = """Answer this board game request: {query}
@@ -386,6 +385,26 @@ def _compact_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
+_VALID_THINKING_LEVELS = ("MINIMAL", "LOW", "MEDIUM", "HIGH")
+
+
+def _configured_thinking_level(env_var: str, default: str) -> str:
+    """환경 변수로 ThinkingLevel을 실험·오버라이드할 수 있게 하되, 잘못된 값은 기본값을 쓴다."""
+    val = os.environ.get(env_var, "").strip().upper()
+    return val if val in _VALID_THINKING_LEVELS else default
+
+
+def _empty_usage() -> dict[str, int]:
+    return {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
+        "candidates_tokens": 0,
+        "thoughts_tokens": 0,
+        "output_tokens": 0,
+    }
+
+
 class GoogleGeminiClient:
     def __init__(self, api_key: str):
         from google import genai
@@ -395,7 +414,36 @@ class GoogleGeminiClient:
             api_key=api_key,
             http_options=self._types.HttpOptions(retry_options=self._retry_options(RETRY_ATTEMPTS)),
         )
-        self.usage = {"calls": 0, "prompt_tokens": 0, "output_tokens": 0}  # 오프라인 작업 비용 집계용
+        self._usage_lock = threading.Lock()
+        self._extract_sys_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], str] = {}
+        self.usage = _empty_usage()  # 오프라인 작업 비용·토큰 집계용
+
+    def _record_usage(self, resp) -> None:
+        meta = getattr(resp, "usage_metadata", None)
+        prompt_tok = getattr(meta, "prompt_token_count", 0) or 0
+        cached_tok = getattr(meta, "cached_content_token_count", 0) or 0
+        cand_tok = getattr(meta, "candidates_token_count", 0) or 0
+        thought_tok = getattr(meta, "thoughts_token_count", 0) or 0
+        lock = getattr(self, "_usage_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            self.usage["calls"] = self.usage.get("calls", 0) + 1
+            self.usage["prompt_tokens"] = self.usage.get("prompt_tokens", 0) + prompt_tok
+            self.usage["cached_tokens"] = self.usage.get("cached_tokens", 0) + cached_tok
+            self.usage["candidates_tokens"] = self.usage.get("candidates_tokens", 0) + cand_tok
+            self.usage["thoughts_tokens"] = self.usage.get("thoughts_tokens", 0) + thought_tok
+            self.usage["output_tokens"] = self.usage.get("output_tokens", 0) + cand_tok + thought_tok
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def usage_snapshot(self) -> dict[str, int]:
+        lock = getattr(self, "_usage_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(self.usage)
+        return dict(self.usage)
 
     def _retry_options(self, attempts: int):
         return self._types.HttpRetryOptions(
@@ -425,6 +473,7 @@ class GoogleGeminiClient:
         timeout_seconds: int = TIMEOUT_SECONDS,
         retry_attempts: int | None = None,
         thinking_level=None,
+        system_instruction: str | None = None,
     ) -> dict:
         t = self._types
         if thinking_level is None:
@@ -433,27 +482,39 @@ class GoogleGeminiClient:
             level = getattr(t.ThinkingLevel, thinking_level)
         else:
             level = thinking_level
+        config_kwargs: dict = {
+            "response_mime_type": "application/json",
+            "response_schema": schema,
+            "max_output_tokens": max_output_tokens,
+            "thinking_config": t.ThinkingConfig(thinking_level=level),
+            "http_options": self._http_options(timeout_seconds, retry_attempts=retry_attempts),
+        }
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
         try:
             resp = self._client.models.generate_content(
                 model=model,
                 contents=prompt,
-                config=t.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=schema,
-                    max_output_tokens=max_output_tokens,
-                    thinking_config=t.ThinkingConfig(thinking_level=level),
-                    http_options=self._http_options(timeout_seconds, retry_attempts=retry_attempts),
-                ),
+                config=t.GenerateContentConfig(**config_kwargs),
             )
-            meta = getattr(resp, "usage_metadata", None)
-            self.usage["calls"] += 1
-            self.usage["prompt_tokens"] += getattr(meta, "prompt_token_count", 0) or 0
-            self.usage["output_tokens"] += (getattr(meta, "candidates_token_count", 0) or 0) + (
-                getattr(meta, "thoughts_token_count", 0) or 0
-            )
+            self._record_usage(resp)
             return json.loads(resp.text)
         except Exception as exc:
             raise GeminiError(f"Gemini request failed: {exc}") from exc
+
+    def _extract_system_instruction(self, mechanic_names: Sequence[str], theme_names: Sequence[str]) -> str:
+        key = (tuple(mechanic_names), tuple(theme_names))
+        cache = getattr(self, "_extract_sys_cache", None)
+        if cache is not None and key in cache:
+            return cache[key]
+        text = EXTRACT_PROMPT.format(
+            mechanics=_compact_json(list(key[0])),
+            themes=_compact_json(list(key[1])),
+            categories=_compact_json(list(CATEGORY_NAMES)),
+        )
+        if cache is not None:
+            cache[key] = text
+        return text
 
     def extract_intent(self, query, mechanic_names, theme_names) -> QueryIntent:
         schema = {
@@ -482,12 +543,14 @@ class GoogleGeminiClient:
             },
             "required": ["search_text"],
         }
-        data = self._generate(EXTRACT_MODEL, EXTRACT_PROMPT.format(
-                query=query,
-                mechanics=_compact_json(list(mechanic_names)),
-                themes=_compact_json(list(theme_names)),
-                categories=_compact_json(list(CATEGORY_NAMES)),
-            ), schema, EXTRACT_MAX_TOKENS)
+        data = self._generate(
+            EXTRACT_MODEL,
+            f"Request: {query}",
+            schema,
+            EXTRACT_MAX_TOKENS,
+            thinking_level=_configured_thinking_level("GEMINI_EXTRACT_THINKING", EXTRACT_THINKING_LEVEL),
+            system_instruction=self._extract_system_instruction(mechanic_names, theme_names),
+        )
         return _intent_from_dict(data)
 
     def _embed(self, texts: list[str]) -> np.ndarray:
@@ -612,10 +675,13 @@ class GoogleGeminiClient:
             # 상한 없는 마지막 칸 (예: 2 hr or more)은 하한만 알린다
             filter_parts.append(f"{min_time}+ min")
         filters = ", ".join(filter_parts) if filter_parts else "none"
-        prompt = RERANK_PROMPT.format(
-            query=query, filters=filters, games=_compact_json(list(games))
-        )
+        prompt = f"Request: {query}\nSelected filters: {filters}\nGames: {_compact_json(list(games))}"
         model = RERANK_FAST_MODEL if fast else RERANK_MODEL
+        level = (
+            _configured_thinking_level("GEMINI_RERANK_FAST_THINKING", RERANK_FAST_THINKING_LEVEL)
+            if fast
+            else _configured_thinking_level("GEMINI_RERANK_THINKING", RERANK_THINKING_LEVEL)
+        )
         data = self._generate(
             model,
             prompt,
@@ -623,7 +689,8 @@ class GoogleGeminiClient:
             RERANK_MAX_TOKENS,
             RERANK_TIMEOUT_SECONDS,
             retry_attempts=RERANK_RETRY_ATTEMPTS,
-            thinking_level="LOW",
+            thinking_level=level,
+            system_instruction=RERANK_PROMPT,
         )
         try:
             interpretation = data["interpretation"]
@@ -649,7 +716,7 @@ class GoogleGeminiClient:
                     http_options=self._http_options(WEB_SDK_TIMEOUT_SECONDS, retry_attempts=1),
                 ),
             )
-            self.usage["calls"] += 1
+            self._record_usage(resp)
             meta = resp.candidates[0].grounding_metadata
             entry = getattr(meta, "search_entry_point", None)
             html = getattr(entry, "rendered_content", None) or ""

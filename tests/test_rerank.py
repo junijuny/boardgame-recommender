@@ -36,16 +36,39 @@ class RerankTest(unittest.TestCase):
         profiles.PROFILES[IDS[1]] = {"profile": "A calm family game."}
         f0, f1 = rerank.rerank_facts(0), rerank.rerank_facts(1)
         for f in (f0, f1):
-            for key in ("bgg_id", "name", "year", "mechanics", "themes", "categories", "weight",
-                        "age", "players", "good_players", "playtime", "reviews", "rating", "profile"):
+            for key in ("bgg_id", "name", "players", "playtime", "reviews", "rating"):
                 self.assertIn(key, f)
             self.assertNotIn("web_mentioned", f)
+            # 값이 None이거나 빈 배열이면 토큰 절감을 위해 생략된다
+            for v in f.values():
+                self.assertIsNotNone(v)
+                if isinstance(v, list):
+                    self.assertTrue(v)
         self.assertEqual(f1["profile"], "A calm family game.")
         desc = df.iloc[0]["Description"]
         self.assertEqual(f0["profile"], (desc if isinstance(desc, str) else "")[:150])
         self.assertLessEqual(len(f0["profile"]), 150)
         self.assertTrue(rerank.rerank_facts(0, frozenset({IDS[0]}))["web_mentioned"])
         self.assertFalse(rerank.rerank_facts(0, frozenset({-1}))["web_mentioned"])
+
+    def test_facts_omits_unknown_weight_age_and_rounds_age(self):
+        saved = (df.at[1, "GameWeight"], df.at[1, "ComAgeRec"], df.at[1, "GoodPlayers"])
+        try:
+            df.at[1, "GameWeight"] = 0.0
+            df.at[1, "ComAgeRec"] = 0.0
+            df.at[1, "GoodPlayers"] = ()
+            f_empty = rerank.rerank_facts(1)
+            df.at[1, "GameWeight"] = 2.345
+            df.at[1, "ComAgeRec"] = 8.6666666
+            df.at[1, "GoodPlayers"] = (2, 4)
+            f_full = rerank.rerank_facts(1)
+        finally:
+            df.at[1, "GameWeight"], df.at[1, "ComAgeRec"], df.at[1, "GoodPlayers"] = saved
+        for key in ("weight", "age", "good_players"):
+            self.assertNotIn(key, f_empty)
+        self.assertEqual(f_full["weight"], 2.35)
+        self.assertEqual(f_full["age"], 8.7)
+        self.assertEqual(f_full["good_players"], [2, 4])
 
     def test_facts_include_profile_metadata_and_valid_text_dependency(self):
         profiles.PROFILES[IDS[1]] = {

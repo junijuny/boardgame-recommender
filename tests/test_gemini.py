@@ -33,7 +33,7 @@ class ExtractPromptTest(unittest.TestCase):
 
     def test_model_allocation(self):
         self.assertEqual(gemini.EXTRACT_MODEL, "gemini-4-hydrogen")
-        self.assertEqual(gemini.RERANK_MODEL, "gemini-4-hydrogen")
+        self.assertEqual(gemini.RERANK_MODEL, "gemini-3.8-flash")
         self.assertEqual(gemini.RERANK_FAST_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.EXPLAIN_MODEL, "gemini-3.5-flash-lite")
         self.assertEqual(gemini.WEB_MODEL, "gemini-3.5-flash-lite")
@@ -46,26 +46,85 @@ class ExtractPromptTest(unittest.TestCase):
         self.assertEqual(client._thinking_level("gemini-4-hydrogen"), "low")
         self.assertEqual(client._thinking_level("gemini-3.5-flash-lite"), "minimal")
 
-    def test_rerank_fast_flag_selects_fast_model_with_low_thinking(self):
+    def test_rerank_fast_flag_selects_fast_model_with_minimal_thinking(self):
         from types import SimpleNamespace as NS
 
         client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
         client._types = NS(ThinkingLevel=NS(MINIMAL="minimal", LOW="low"))
         seen = []
 
-        def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=35, retry_attempts=None, thinking_level=None):
-            seen.append((model, thinking_level))
+        def fake_generate(
+            model, prompt, schema, max_tokens, timeout_seconds=35, retry_attempts=None,
+            thinking_level=None, system_instruction=None,
+        ):
+            seen.append((model, thinking_level, system_instruction))
             return {"interpretation": "Read as: ok", "ranked_ids": [1], "weak_match": False}
 
         client._generate = fake_generate
-        client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=False)
-        client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=True)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_RERANK_THINKING", None)
+            os.environ.pop("GEMINI_RERANK_FAST_THINKING", None)
+            client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=False)
+            client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], fast=True)
         self.assertEqual(
             seen,
             [
-                (gemini.RERANK_MODEL, "LOW"),
-                (gemini.RERANK_FAST_MODEL, "LOW"),
+                (gemini.RERANK_MODEL, "LOW", gemini.RERANK_PROMPT),
+                (gemini.RERANK_FAST_MODEL, "MINIMAL", gemini.RERANK_PROMPT),
             ],
+        )
+
+    def test_extract_intent_uses_system_instruction_and_env_thinking_override(self):
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        client._extract_sys_cache = {}
+        seen = []
+
+        def fake_generate(
+            model, prompt, schema, max_tokens, timeout_seconds=35, retry_attempts=None,
+            thinking_level=None, system_instruction=None,
+        ):
+            seen.append((model, prompt, thinking_level, system_instruction))
+            return {"search_text": "co-op"}
+
+        client._generate = fake_generate
+        with mock.patch.dict(os.environ, {"GEMINI_EXTRACT_THINKING": "minimal"}):
+            client.extract_intent("협력 게임", ["Cooperative Game"], ["Sci-Fi"])
+            client.extract_intent("파티 게임", ["Cooperative Game"], ["Sci-Fi"])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][0], gemini.EXTRACT_MODEL)
+        self.assertEqual(seen[0][1], "Request: 협력 게임")
+        self.assertEqual(seen[0][2], "MINIMAL")
+        self.assertIn("Cooperative Game", seen[0][3])
+        self.assertIn("Sci-Fi", seen[0][3])
+        self.assertNotIn("협력 게임", seen[0][3])
+        # 동일 어휘 목록이면 캐시된 system_instruction 문자열을 재사용한다
+        self.assertIs(seen[0][3], seen[1][3])
+
+    def test_record_usage_tracks_cached_and_thoughts_tokens(self):
+        from types import SimpleNamespace as NS
+
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        client.usage = gemini._empty_usage()
+        resp = NS(
+            usage_metadata=NS(
+                prompt_token_count=3000,
+                cached_content_token_count=2400,
+                candidates_token_count=180,
+                thoughts_token_count=420,
+            )
+        )
+        client._record_usage(resp)
+        snap = client.usage_snapshot()
+        self.assertEqual(
+            snap,
+            {
+                "calls": 1,
+                "prompt_tokens": 3000,
+                "cached_tokens": 2400,
+                "candidates_tokens": 180,
+                "thoughts_tokens": 420,
+                "output_tokens": 600,
+            },
         )
 
 
@@ -220,19 +279,20 @@ class RerankParsingTest(unittest.TestCase):
         def fake_generate(model, prompt, schema, max_tokens, timeout_seconds=10, **kwargs):
             seen["model"] = model
             seen["prompt"] = prompt
+            seen["system_instruction"] = kwargs.get("system_instruction")
             seen["timeout_seconds"] = timeout_seconds
             seen["retry_attempts"] = kwargs.get("retry_attempts")
             return {"interpretation": "Read as: x", "ranked_ids": [], "weak_match": True}
 
         client._generate = fake_generate
         client.rerank("q", [{"bgg_id": 1, "name": "Catan"}], players=2, max_time=45)
-        self.assertEqual(seen["model"], "gemini-4-hydrogen")
+        self.assertEqual(seen["model"], "gemini-3.8-flash")
         self.assertEqual(seen["timeout_seconds"], gemini.RERANK_TIMEOUT_SECONDS)
         self.assertEqual(seen["retry_attempts"], gemini.RERANK_RETRY_ATTEMPTS)
         self.assertIn("Selected filters: 2 players, up to 45 min", seen["prompt"])
         self.assertIn('[{"bgg_id":1,"name":"Catan"}]', seen["prompt"])
-        self.assertIn("absurd, impossible", seen["prompt"])
-        self.assertIn("specific subject or domain", seen["prompt"])
+        self.assertIn("absurd, impossible", seen["system_instruction"])
+        self.assertIn("specific subject or domain", seen["system_instruction"])
 
     def test_rerank_prompt_describes_time_slot(self):
         seen = {}

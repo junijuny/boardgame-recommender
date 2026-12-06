@@ -56,14 +56,71 @@ def unreachable(entry: dict) -> list[int]:
     return [g for g in entry["good"] if g not in reachable]
 
 
-def _mean(values: list[float]) -> float | None:
-    return round(float(np.mean(values)), 4) if values else None
+def _mean(values: list[float], digits: int = 4) -> float | None:
+    return round(float(np.mean(values)), digits) if values else None
+
+
+def _percentile(values: list[float], q: float, digits: int = 1) -> float | None:
+    return round(float(np.percentile(values, q)), digits) if values else None
+
+
+_TOKEN_KEYS = ("calls", "prompt_tokens", "cached_tokens", "candidates_tokens", "thoughts_tokens")
+
+
+def _usage_snapshot() -> dict[str, int] | None:
+    client = gemini.get_client()
+    if client is None:
+        return None
+    if hasattr(client, "usage_snapshot"):
+        snap = client.usage_snapshot()
+    elif isinstance(getattr(client, "usage", None), dict):
+        snap = dict(client.usage)
+    else:
+        return None
+    return {k: int(snap.get(k, 0)) for k in _TOKEN_KEYS}
+
+
+def _usage_delta(before: dict[str, int] | None, after: dict[str, int] | None) -> dict[str, int] | None:
+    if before is None or after is None:
+        return None
+    return {k: max(0, after[k] - before[k]) for k in _TOKEN_KEYS}
+
+
+def _summarize_latency(rows: list[dict]) -> dict | None:
+    timings = [r["timings_ms"] for r in rows if isinstance(r.get("timings_ms"), dict)]
+    totals = [float(t["total_ms"]) for t in timings if "total_ms" in t]
+    if not totals:
+        return None
+    out: dict[str, float | None] = {
+        "mean": _mean(totals, 1),
+        "p50": _percentile(totals, 50, 1),
+        "p95": _percentile(totals, 95, 1),
+    }
+    for stage in ("extract_ms", "embed_ms", "rerank_ms"):
+        vals = [float(t[stage]) for t in timings if stage in t]
+        if vals:
+            out[stage.removesuffix("_ms") + "_mean"] = _mean(vals, 1)
+    return out
+
+
+def _summarize_tokens(rows: list[dict]) -> dict | None:
+    toks = [r["tokens"] for r in rows if isinstance(r.get("tokens"), dict)]
+    if not toks:
+        return None
+    return {
+        "calls_total": sum(int(t.get("calls", 0)) for t in toks),
+        "prompt_mean": _mean([float(t.get("prompt_tokens", 0)) for t in toks], 1),
+        "cached_mean": _mean([float(t.get("cached_tokens", 0)) for t in toks], 1),
+        "candidates_mean": _mean([float(t.get("candidates_tokens", 0)) for t in toks], 1),
+        "thoughts_mean": _mean([float(t.get("thoughts_tokens", 0)) for t in toks], 1),
+        "thoughts_total": sum(int(t.get("thoughts_tokens", 0)) for t in toks),
+    }
 
 
 def _summarize(rows: list[dict]) -> dict:
     scored = [r for r in rows if r["hit_at_5"] is not None]
     weak = [r["weak_match"] for r in rows if r["weak_match"] is not None]
-    return {
+    out = {
         "queries": len(rows),
         "hit_at_5": _mean([float(r["hit_at_5"]) for r in scored]),
         "precision_at_5": _mean([r["precision_at_5"] for r in scored]),
@@ -72,6 +129,13 @@ def _summarize(rows: list[dict]) -> dict:
         "bad_in_top5_rate": _mean([float(r["bad_in_top5"]) for r in rows]),
         "weak_match_rate": _mean([float(w) for w in weak]) if weak else None,
     }
+    latency = _summarize_latency(rows)
+    if latency is not None:
+        out["latency_ms"] = latency
+    tokens = _summarize_tokens(rows)
+    if tokens is not None:
+        out["tokens"] = tokens
+    return out
 
 
 def _search_with_retry(
@@ -105,18 +169,25 @@ def run(
     on_step=None,
     retries: int = QUERY_RETRY_ATTEMPTS,
     retry_delay: float = QUERY_RETRY_DELAY_SECONDS,
+    verbose: bool = False,
 ) -> dict:
     limit = natural_search.SHORTLIST_SIZE if recall_n is None else recall_n
     per_query = []
-    for entry in entries:
+    total_n = len(entries)
+    for idx, entry in enumerate(entries, start=1):
         good, bad = set(entry["good"]), set(entry["bad"])
+        before = _usage_snapshot()
+        t0 = time.perf_counter()
         found = _search_with_retry(search, entry, attempts=retries, retry_delay=retry_delay)
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        after = _usage_snapshot()
+        timings = dict(found.timings_ms) if getattr(found, "timings_ms", None) else {"total_ms": wall_ms}
         rows = found.games
         top = [int(r["BGGId"]) for r in rows][:K]
         # 재현율은 재정렬 전 후보 묶음(상위 recall_n)에서 계산한다
         ids = [int(i) for i in found.shortlist_ids][:limit]
         scored = bool(good)
-        per_query.append({
+        item = {
             "query": entry["query"],
             "type": entry["type"],
             "ids": top,
@@ -128,7 +199,22 @@ def run(
             "bad_in_top5": any(i in bad for i in top),
             "weak_match": bool(found.weak_match),
             "expect_weak_match": entry["expect_weak_match"],
-        })
+            "timings_ms": timings,
+        }
+        token_delta = _usage_delta(before, after)
+        if token_delta is not None:
+            item["tokens"] = token_delta
+        per_query.append(item)
+        if verbose:
+            extr = timings.get("extract_ms", 0.0) / 1000.0
+            rrnk = timings.get("rerank_ms", 0.0) / 1000.0
+            tot = timings.get("total_ms", wall_ms) / 1000.0
+            thk = token_delta["thoughts_tokens"] if token_delta is not None else 0
+            print(
+                f"[{idx:>2}/{total_n}] {entry['type']:<9} {tot:>5.1f}s "
+                f"(extr {extr:>4.1f}s, rrnk {rrnk:>4.1f}s, thk {thk:>4}) {entry['query'][:32]}",
+                flush=True,
+            )
         if on_step is not None:
             on_step()
     summary = _summarize(per_query)
@@ -171,6 +257,10 @@ def _fmt(value) -> str:
     return "  -  " if value is None else f"{value:.2f}"
 
 
+def _fmt_num(value, width: int = 6) -> str:
+    return "-".rjust(width) if value is None else f"{value:{width}.0f}"
+
+
 def print_table(result: dict) -> None:
     print(f"== {result['label']} ==")
     print(f"{'type':<11}{'n':>3}  hit@5  prec@5  recall  dup   bad   weak")
@@ -181,21 +271,41 @@ def print_table(result: dict) -> None:
             f"{_fmt(s['recall_at_n'])}   {_fmt(s['series_duplicate_rate'])}  "
             f"{_fmt(s['bad_in_top5_rate'])}  {_fmt(s['weak_match_rate'])}"
         )
+    if "latency_ms" in result["summary"]:
+        print("\nLatency (ms):")
+        print(f"{'type':<11}{'mean':>6} {'p50':>6} {'p95':>6} {'extr':>6} {'emb':>6} {'rrnk':>6}")
+        for name, s in groups.items():
+            lat = s.get("latency_ms") or {}
+            print(
+                f"{name:<11}{_fmt_num(lat.get('mean'))} {_fmt_num(lat.get('p50'))} {_fmt_num(lat.get('p95'))} "
+                f"{_fmt_num(lat.get('extract_mean'))} {_fmt_num(lat.get('embed_mean'))} {_fmt_num(lat.get('rerank_mean'))}"
+            )
+    if "tokens" in result["summary"]:
+        tok = result["summary"]["tokens"]
+        print(
+            "\nTokens (ALL mean/query): "
+            f"prompt={tok['prompt_mean']}, cached={tok['cached_mean']}, "
+            f"output={tok['candidates_mean']}, thoughts={tok['thoughts_mean']} "
+            f"(thoughts_total={tok['thoughts_total']}, calls={tok['calls_total']})"
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", required=True)
     parser.add_argument("--fresh-intents", action="store_true", help="저장된 의도를 무시(프롬프트 변경 후)")
+    parser.add_argument("--no-cache", action="store_true", help="디스크 캐시를 읽지 않고 실호출 지연 시간 측정")
     args = parser.parse_args()
 
     entries = json.loads(QUERY_FILE.read_text(encoding="utf-8"))
     cache = DiskCache(CACHE_FILE)
-    cache.load(fresh_intents=args.fresh_intents)
+    if not args.no_cache:
+        cache.load(fresh_intents=args.fresh_intents)
     try:
-        result = run(entries, args.label, on_step=cache.save)
+        result = run(entries, args.label, on_step=None if args.no_cache else cache.save, verbose=True)
     finally:
-        cache.save()
+        if not args.no_cache:
+            cache.save()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out = RESULTS_DIR / f"{args.label}.json"
     out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

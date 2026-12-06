@@ -58,8 +58,10 @@ CACHE_SIZE = 256
 # 프로필 임베딩이 있는 게임의 유사도 = (1-w)*원문 코사인 + w*프로필 코사인 (0 = 원문만, 1 = 프로필만)
 PROFILE_VECTOR_WEIGHT = 0.5
 PROFILE_DOC_VERSION = 1
-# 점수 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
-SHORTLIST_SIZE = 25
+# 점수·Reverse-RAG 합집합 상위 이 개수(시리즈당 1개)를 재정렬에 보낸다
+SHORTLIST_SIZE = 18
+# Reverse-RAG 후보가 DB에 이 개수 이상 매칭되면 경량 재순위 모델로 빠르게 처리한다
+RERANK_CANDIDATE_FAST_MIN = 3
 # Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
 RERANK_WALL_SECONDS = 15
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
@@ -96,6 +98,7 @@ class NaturalResult:
     shortlist_ids: list[int]
     web: dict | None = None
     filters: dict | None = None
+    timings_ms: dict[str, float] | None = None
 
 
 @dataclass
@@ -641,8 +644,25 @@ def natural_search(
     if client is None or index is None:
         raise RuntimeError("Natural language search is not available")
 
+    t_start = time.perf_counter()
+    extract_ms = 0.0
+    web_ms = 0.0
+    embed_ms = 0.0
+    rerank_ms = 0.0
+
+    def _timings() -> dict[str, float]:
+        return {
+            "extract_ms": extract_ms,
+            "web_ms": web_ms,
+            "embed_ms": embed_ms,
+            "rerank_ms": rerank_ms,
+            "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+        }
+
     mode = popularity_mode if popularity_mode in POPULARITY_MODES else "all"
+    t0 = time.perf_counter()
     intent = _get_intent(client, query)
+    extract_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     if filter_overrides:
         intent = apply_filter_overrides(intent, filter_overrides, query)
     active_filters = serialize_filters(intent)
@@ -685,7 +705,7 @@ def natural_search(
 
     cand_idx = np.flatnonzero(mask)
     if len(cand_idx) == 0:
-        return _empty_result(active_filters)
+        return _empty_result(active_filters, _timings())
 
     # 웹 근거 결과는 이 응답에만 쓰고 캐시·로그에 남기지 않는다 (Gemini API 추가 약관)
     # 웹 검색과 질의 임베딩은 서로 독립이므로 병렬로 실행해 전체 지연을 줄인다
@@ -694,9 +714,11 @@ def natural_search(
     web_info: dict | None = None
     prefetched_vec: np.ndarray | None = None
     if use_web:
+        t_web = time.perf_counter()
         web_future = _web_pool.submit(web_search.lookup, intent.web_query or query)
         web_deadline = time.monotonic() + WEB_WALL_SECONDS
         if intent.search_text and not sort_column:
+            t_emb = time.perf_counter()
             try:
                 prefetched_vec = _get_query_vector(
                     client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
@@ -704,7 +726,9 @@ def natural_search(
             except Exception:
                 web_future.cancel()
                 raise
+            embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
         found = _collect_web_lookup(web_future, web_deadline)
+        web_ms = round((time.perf_counter() - t_web) * 1000.0, 1)
         if found is not None:
             web_ids, web_info = found
 
@@ -720,7 +744,7 @@ def natural_search(
             if sort_column or len(set(series.KEYS[cand_idx[keep]])) >= META_HARD_MIN:
                 cand_idx = cand_idx[keep]
                 if len(cand_idx) == 0:
-                    return _empty_result(active_filters)
+                    return _empty_result(active_filters, _timings())
             elif keep.any():
                 meta_pin = keep
 
@@ -788,7 +812,7 @@ def natural_search(
             # "가장 유명한 협력 게임": 태그가 하나라도 있는 게임 안에서만 순위를 매긴다
             keep = tag_hits > 0
             if not keep.any():
-                return _empty_result(active_filters)
+                return _empty_result(active_filters, _timings())
             cand_idx, tag_hits, weighted_hits = cand_idx[keep], tag_hits[keep], weighted_hits[keep]
             matched = {k: v[keep] for k, v in matched.items()}
         tag_ratio = weighted_hits / max(tag_weight_total, 1e-6)
@@ -797,13 +821,14 @@ def natural_search(
     # 부정·제외 조건이 있는 질의는 원문의 부정어가 밀집 벡터를 오염시키므로 긍정 search_text만 임베딩한다
     embedding = None
     if intent.search_text and not (sort_column and exact_applied and not include_total and not intent.terms):
-        query_vec = (
-            prefetched_vec
-            if prefetched_vec is not None
-            else _get_query_vector(
+        if prefetched_vec is not None:
+            query_vec = prefetched_vec
+        else:
+            t_emb = time.perf_counter()
+            query_vec = _get_query_vector(
                 client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
             )
-        )
+            embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
         raw = index.vectors[cand_idx] @ query_vec
         if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
             pos = index.profile_pos[cand_idx]
@@ -853,6 +878,7 @@ def natural_search(
         if skip_rerank:
             result = None
         else:
+            t_rr = time.perf_counter()
             result = _get_rerank(
                 query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
                 web_ids=web_ids, use_cache=not use_web, min_time=min_time,
@@ -863,6 +889,7 @@ def natural_search(
                     else (mode, _override_fingerprint(filter_overrides))
                 ),
             )
+            rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 1)
         if result is None:  # 재정렬 생략 또는 실패 -> 기존 순서
             picked = ordered[eng.diversify(cand_idx[ordered], score[ordered], top_n)]
         else:
@@ -890,7 +917,7 @@ def natural_search(
         record["SortedBy"] = intent.sort
         results.append(record)
     shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[cand_idx[shortlist]]]
-    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info, active_filters)
+    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info, active_filters, _timings())
 
 
 def _build_shortlist(
@@ -944,8 +971,8 @@ def _build_shortlist(
     return np.array(combined[:SHORTLIST_SIZE], dtype=int)
 
 
-def _empty_result(filters: dict | None = None) -> NaturalResult:
-    return NaturalResult([], None, False, [], None, filters)
+def _empty_result(filters: dict | None = None, timings_ms: dict[str, float] | None = None) -> NaturalResult:
+    return NaturalResult([], None, False, [], None, filters, timings_ms)
 
 
 def _collect_web_lookup(future: concurrent.futures.Future, deadline: float):
@@ -965,10 +992,14 @@ def _web_lookup(query: str):
 
 
 def _use_fast_rerank(intent: gemini.QueryIntent) -> bool:
-    """구체적 메커니즘·테마·고유명사 키워드가 있고 자유 형식 제외(avoid)가 없는 질의는 경량 모델로 빠르게 재순위한다.
-    추상적 대상·분위기(audience/mood) 질의는 풀 Flash 모델을 유지해 정밀도를 지킨다."""
-    has_concrete = bool(intent.include_mechanics or intent.include_themes or intent.keywords)
-    return has_concrete and not intent.avoid
+    """자유 형식 제외(avoid)가 없는 질의에서 구체적 태그/키워드가 있거나,
+    1단계 gemini-4-hydrogen의 Reverse-RAG 후보가 DB에 충분히 매칭되면 경량 모델(flash-lite MINIMAL)로 빠르게 재순위한다.
+    자유 부정어(avoid)가 있거나 후보 매칭이 부족한 까다로운 질의만 풀 모델(RERANK_MODEL)로 에스컬레이션한다."""
+    if intent.avoid:
+        return False
+    if intent.include_mechanics or intent.include_themes or intent.keywords:
+        return True
+    return len(_match_candidate_ids(intent.candidate_titles)) >= RERANK_CANDIDATE_FAST_MIN
 
 
 def _get_rerank(

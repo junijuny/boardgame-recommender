@@ -1101,11 +1101,28 @@ class YearFilterAndRoutingTest(unittest.TestCase):
         search_full("할머니와 함께", 4, 120)
         self.assertEqual(self.fake.rerank_fast_flags[-1], False)
 
-        # 자유 형식 부정(avoid) 포함 -> fast=False (풀 Flash 유지)
+        # 자유 형식 부정(avoid) 포함 -> fast=False (풀 모델 유지)
         self.fake.intent = QueryIntent(
             "peaceful game", include_mechanics=("Cooperative Game",), avoid=("direct conflict",)
         )
         search_full("갈등 없는 협력 게임", 4, 120)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], False)
+
+        # 추상 질의라도 Reverse-RAG 후보가 DB에 3개 이상 매칭되고 avoid가 없으면 fast=True
+        self.fake.intent = QueryIntent(
+            "calm family game for grandparents",
+            candidate_titles=("Rummikub", "Carcassonne", "Azul"),
+        )
+        search_full("할머니와 함께 2", 4, 120)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], True)
+
+        # Reverse-RAG 후보가 많아도 avoid가 있으면 fast=False
+        self.fake.intent = QueryIntent(
+            "calm family game",
+            candidate_titles=("Rummikub", "Carcassonne", "Azul"),
+            avoid=("direct conflict",),
+        )
+        search_full("할머니와 함께 갈등 없이", 4, 120)
         self.assertEqual(self.fake.rerank_fast_flags[-1], False)
 
 

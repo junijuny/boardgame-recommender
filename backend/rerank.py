@@ -43,22 +43,35 @@ def rerank_facts(idx: int, web_ids: frozenset[int] = frozenset()) -> dict:
     if not isinstance(text, str) or not text.strip():
         description = row["Description"]
         text = (description if isinstance(description, str) else "")[:FALLBACK_PROFILE_CHARS]
-    facts = {
+    mechanics_list = _names(eng.mechanics, idx)
+    themes_list = _names(eng.themes, idx)
+    categories_list = [c.removeprefix("Cat:") for c in features.CATEGORY_COLUMNS if row[c] > 0]
+    good_players = [int(p) for p in row["GoodPlayers"]]
+    year = int(row["YearPublished"])
+    facts: dict = {
         "bgg_id": bgg_id,
         "name": str(row["Name"]),
-        "year": int(row["YearPublished"]),
-        "mechanics": _names(eng.mechanics, idx),
-        "themes": _names(eng.themes, idx),
-        "categories": [c.removeprefix("Cat:") for c in features.CATEGORY_COLUMNS if row[c] > 0],
-        "weight": round(weight, 2) if weight > 0 else None,
-        "age": age if age > 0 else None,
         "players": _range(row["MinPlayers"], row["MaxPlayers"]),
-        "good_players": [int(p) for p in row["GoodPlayers"]],
         "playtime": _range(row["ComMinPlaytime"], row["ComMaxPlaytime"], " min"),
         "reviews": int(row["NumUserRatings"]),
         "rating": round(float(row["BayesAvgRating"]), 1),
-        "profile": text,
     }
+    if year:
+        facts["year"] = year
+    if mechanics_list:
+        facts["mechanics"] = mechanics_list
+    if themes_list:
+        facts["themes"] = themes_list
+    if categories_list:
+        facts["categories"] = categories_list
+    if weight > 0:
+        facts["weight"] = round(weight, 2)
+    if age > 0:
+        facts["age"] = round(age, 1)
+    if good_players:
+        facts["good_players"] = good_players
+    if text:
+        facts["profile"] = text
     text_dep = _text_dependency(row["LanguageEase"]) if "LanguageEase" in row.index else None
     if text_dep is not None:
         facts["text_dependency"] = text_dep

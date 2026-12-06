@@ -151,6 +151,58 @@ class MetricsTest(unittest.TestCase):
             ev.run([entry], "budget-test", search=exhausted, retries=3, retry_delay=0)
         self.assertEqual(calls, 1)
 
+    def test_run_records_timings_and_token_summary(self):
+        gid = bgg_id("Pandemic")
+        rows = [{"BGGId": gid, "Name": "Pandemic"}]
+        entries = [
+            {"query": "q1", "type": "genre", "players": 4, "max_time": 120,
+             "good": [gid], "bad": [], "expect_weak_match": False},
+            {"query": "q2", "type": "genre", "players": 4, "max_time": 120,
+             "good": [gid], "bad": [], "expect_weak_match": False},
+        ]
+
+        class UsageClient:
+            def __init__(self):
+                self.usage = {
+                    "calls": 0, "prompt_tokens": 0, "cached_tokens": 0,
+                    "candidates_tokens": 0, "thoughts_tokens": 0, "output_tokens": 0,
+                }
+
+        client = UsageClient()
+        old_client = ev.gemini._client
+        ev.gemini.set_client(client)
+
+        def fake(q, p, t, top_n, allow_web):
+            client.usage["calls"] += 2
+            client.usage["prompt_tokens"] += 4000
+            client.usage["cached_tokens"] += 2000
+            client.usage["candidates_tokens"] += 200
+            client.usage["thoughts_tokens"] += 300 if q == "q1" else 500
+            timings = (
+                {"extract_ms": 1000.0, "web_ms": 0.0, "embed_ms": 200.0, "rerank_ms": 1800.0, "total_ms": 3000.0}
+                if q == "q1"
+                else {"extract_ms": 2000.0, "web_ms": 0.0, "embed_ms": 400.0, "rerank_ms": 2600.0, "total_ms": 5000.0}
+            )
+            return ns.NaturalResult(rows, None, False, [gid], None, None, timings)
+
+        try:
+            result = ev.run(entries, "timing-test", search=fake)
+        finally:
+            ev.gemini._client = old_client
+
+        lat = result["summary"]["latency_ms"]
+        self.assertEqual(lat["mean"], 4000.0)
+        self.assertEqual(lat["p50"], 4000.0)
+        self.assertEqual(lat["extract_mean"], 1500.0)
+        self.assertEqual(lat["embed_mean"], 300.0)
+        self.assertEqual(lat["rerank_mean"], 2200.0)
+        tok = result["summary"]["tokens"]
+        self.assertEqual(tok["calls_total"], 4)
+        self.assertEqual(tok["prompt_mean"], 4000.0)
+        self.assertEqual(tok["cached_mean"], 2000.0)
+        self.assertEqual(tok["thoughts_mean"], 400.0)
+        self.assertEqual(tok["thoughts_total"], 800)
+
 
 class DiskCacheTest(unittest.TestCase):
     def setUp(self):
