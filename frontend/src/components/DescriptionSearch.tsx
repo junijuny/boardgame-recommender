@@ -14,7 +14,7 @@ import { PlayerPicker, TimeSlotPicker } from "./ChoicePickers";
 import { ErrorNotice, LoadingNotice, ServerWakeNotice } from "./LoadingParts";
 import { NoMatchNotice } from "./SearchNotice";
 import WebResultBox from "./WebResultBox";
-import { errorResponse } from "../api";
+import { errorResponse, isTimeoutError } from "../api";
 import { DEFAULT_TIME_SLOT, PLAYER_OPTIONS } from "../filters";
 import { formatHourRange } from "../format";
 import { useExplanations, useIsSlow, useNaturalSearch, useServerInfo } from "../queries";
@@ -55,10 +55,10 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
   const loading = search.isPending;
   const serverInfo = useServerInfo();
   const serverWaking = serverInfo.isPending;
-  // 자연어 검색은 서버가 깨어 있어도 Gemini 분석·재정렬에 몇 초가 걸리므로,
-  // 3초 뒤에는 분석 중 안내를, 12초 이상 길어질 때만 서버 기동 가능성을 함께 알린다.
+  // 자연어 검색은 최대 11초 예산으로 동작하므로, 3초 뒤에는 분석 중 안내를,
+  // 7초가 지나면 마무리 중임을 알리고 11초를 넘기면 즉시 중단해 재시도·빠른 검색을 안내한다.
   const slow = useIsSlow(loading, 3000);
-  const verySlow = useIsSlow(loading, 12000);
+  const verySlow = useIsSlow(loading, 7000);
   // 한 문장 추천 이유: 서버가 켜 둔 경우에만, 검색이 성공한 뒤에 요청한다.
   const explanationsOn = serverInfo.data?.explanations === true;
   const results = search.data?.games;
@@ -193,6 +193,22 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
     if (last) requestSearch(last.exclude_ids ?? [], last);
   }
 
+  // 시간 초과 시 재순위를 건너뛰는 빠른 검색으로 즉시 재시도
+  function handleQuickSearch() {
+    const last = search.variables;
+    const base: NaturalSearchRequest = last ?? {
+      query: query.trim(),
+      players,
+      min_time: time.min,
+      max_time: time.max,
+      exclude_ids: [],
+      popularity_mode: popularityMode,
+      filter_overrides: filterOverrides,
+      skip_rerank: true,
+    };
+    requestSearch(base.exclude_ids ?? [], { ...base, skip_rerank: true });
+  }
+
   const activeFilters = filterOverrides ?? search.data?.filters ?? lastFilters;
   const shownInterpretation = search.data?.interpretation ?? lastInterpretation;
 
@@ -282,8 +298,8 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
               <ServerWakeNotice />
             ) : verySlow ? (
               <LoadingNotice
-                title="Taking a little longer"
-                description="The server may be waking up after a quiet period, or checking extra matches."
+                title="Wrapping up your results"
+                description="Checking the best fits now. If this takes over 11 seconds, we'll stop and let you run a quick search."
               />
             ) : (
               <LoadingNotice
@@ -295,7 +311,9 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
             <DescriptionError
               error={search.error}
               afterRefresh={(search.variables?.exclude_ids?.length ?? 0) > 0}
+              serverWaking={serverWaking}
               onRetry={handleRetry}
+              onQuickSearch={handleQuickSearch}
               onStartOver={handleSearch}
             />
           )}
@@ -307,6 +325,22 @@ export default function DescriptionSearch({ onShowDetail, onSwitchToGame }: Desc
               onUpdate={handleUpdateFilters}
               onReset={() => handleUpdateFilters(null)}
             />
+          )}
+          {search.isSuccess && search.data.fallback && (
+            <div className={clsx(noticeBox, "flex flex-wrap items-center justify-between gap-3")}>
+              <p>Some search steps took longer than usual, so we returned faster results.</p>
+              <button
+                type="button"
+                onClick={handleSearch}
+                disabled={loading}
+                className={clsx(
+                  "min-h-10 rounded-lg border-[1.5px] border-primary bg-card px-3.5 text-sm font-bold text-primary transition-colors hover:bg-line disabled:opacity-50",
+                  focusRing,
+                )}
+              >
+                Retry full search
+              </button>
+            </div>
           )}
           {/* "최신 게임" 검색: 데이터셋이 2021년 출시작까지라 그보다 새 게임은 나올 수 없음을 알린다 */}
           {search.isSuccess && search.data.games[0]?.SortedBy === "newest" && (
@@ -572,11 +606,20 @@ function summarize({ query, players, min_time, max_time, popularity_mode }: Natu
 interface DescriptionErrorProps {
   error: unknown;
   afterRefresh: boolean;
+  serverWaking: boolean;
   onRetry: () => void;
+  onQuickSearch: () => void;
   onStartOver: () => void;
 }
 
-function DescriptionError({ error, afterRefresh, onRetry, onStartOver }: DescriptionErrorProps) {
+function DescriptionError({
+  error,
+  afterRefresh,
+  serverWaking,
+  onRetry,
+  onQuickSearch,
+  onStartOver,
+}: DescriptionErrorProps) {
   const response = errorResponse(error);
   const status = response?.status;
   const detail = response?.data?.detail;
@@ -584,11 +627,30 @@ function DescriptionError({ error, afterRefresh, onRetry, onStartOver }: Descrip
   if (status === 404 && detail === "No games match the selected conditions") {
     return <NoMatchNotice afterRefresh={afterRefresh} onStartOver={onStartOver} />;
   }
+  if (isTimeoutError(error)) {
+    return (
+      <ErrorNotice
+        message={
+          serverWaking
+            ? "The server was waking up and took over 11 seconds. It should be ready now — try again."
+            : "Search took longer than 11 seconds and was stopped. Try again or run a quick search."
+        }
+        onRetry={onRetry}
+        onSecondary={onQuickSearch}
+        secondaryLabel="Quick search"
+      />
+    );
+  }
   if (status === 429) {
     return <ErrorNotice message="Too many searches. Wait a minute and try again." />;
   }
   if (status === 503) {
-    return <ErrorNotice message='Description search is unavailable right now. Try "By game" instead.' />;
+    return (
+      <ErrorNotice
+        message='Description search is unavailable right now. Try again or use "By game" instead.'
+        onRetry={onRetry}
+      />
+    );
   }
   if (status === 400 || status === 422) {
     return <ErrorNotice message="Check the description, player count and play time." />;

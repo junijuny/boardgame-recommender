@@ -26,6 +26,9 @@ const BASE_URL = DEPLOYED_URL ? (import.meta.env.DEV ? "/api" : DEPLOYED_URL) : 
 // 배포 서버는 한동안 요청이 없으면 잠들고, 깨어나는 데 시간이 걸릴 수 있음
 const api = axios.create({ baseURL: BASE_URL, timeout: 60000 });
 
+// 자연어 검색 전용 상한: 백엔드 10.2초 예산 + 네트워크 여유 포함 11초 초과 시 즉시 중단하고 조치 안내
+export const NATURAL_SEARCH_TIMEOUT_MS = 11000;
+
 // 게임 이름 검색 (최대 10개)
 // signal: 검색어가 바뀌면 이전 요청을 취소할 때 쓰는 값 (TanStack Query가 넘겨줌)
 export async function searchGames(query: string, signal?: AbortSignal) {
@@ -78,7 +81,7 @@ export async function naturalSearch({
     ...(popularity_mode && popularity_mode !== "all" ? { popularity_mode } : {}),
     ...(filter_overrides ? { filter_overrides } : {}),
     ...(skip_rerank ? { skip_rerank: true } : {}),
-  });
+  }, { timeout: NATURAL_SEARCH_TIMEOUT_MS });
   // 배포 중(프런트가 먼저 나가는 동안) 옛 서버는 배열을 돌려준다: 한 번의 배포 동안만 받아 준다
   if (Array.isArray(res.data)) {
     return {
@@ -89,6 +92,7 @@ export async function naturalSearch({
       filters: null,
       suggested_game: null,
       redirect_to_game: false,
+      fallback: false,
     } satisfies NaturalSearchResponse;
   }
   return res.data;
@@ -164,4 +168,10 @@ function shuffle<T>(items: T[]): T[] {
 // 서버에 연결조차 못 했거나 axios 오류가 아니면 undefined
 export function errorResponse(err: unknown) {
   return axios.isAxiosError<ApiErrorBody>(err) ? err.response : undefined;
+}
+
+// 클라이언트 11초 제한(ECONNABORTED) 또는 서버 504 시간 초과 여부
+export function isTimeoutError(err: unknown): boolean {
+  if (!axios.isAxiosError(err)) return false;
+  return err.code === "ECONNABORTED" || err.code === "ETIMEDOUT" || err.response?.status === 504;
 }

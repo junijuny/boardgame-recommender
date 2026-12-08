@@ -78,12 +78,14 @@ export function useRecommend() {
   return useMutation({ mutationFn: recommend });
 }
 
-// 서버 정보 (자연어 검색·추천 이유 기능이 켜져 있는지). 한 번만 불러온다.
+// 서버 정보 (자연어 검색·추천 이유 기능이 켜져 있는지).
+// 10분 뒤 탭으로 돌아오면 조용히 다시 핑해 Cloud Run 콜드스타트를 미리 방지한다.
 export function useServerInfo() {
   return useQuery({
     queryKey: ["server-info"],
     queryFn: getServerInfo,
-    staleTime: Infinity,
+    staleTime: 10 * 60 * 1000,
+    refetchOnWindowFocus: true,
     retry: 1,
   });
 }

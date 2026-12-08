@@ -100,6 +100,53 @@ class ExtractPromptTest(unittest.TestCase):
         # 동일 어휘 목록이면 캐시된 system_instruction 문자열을 재사용한다
         self.assertIs(seen[0][3], seen[1][3])
 
+    def test_extract_intent_fast_flag_uses_lite_model_and_tight_timeout(self):
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        client._extract_sys_cache = {}
+        seen = []
+
+        def fake_generate(
+            model, prompt, schema, max_tokens, timeout_seconds=35, retry_attempts=None,
+            thinking_level=None, system_instruction=None,
+        ):
+            seen.append((model, thinking_level, timeout_seconds, retry_attempts))
+            return {"search_text": "co-op"}
+
+        client._generate = fake_generate
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GEMINI_EXTRACT_THINKING", None)
+            os.environ.pop("GEMINI_EXTRACT_FAST_THINKING", None)
+            client.extract_intent("협력 게임", ["Cooperative Game"], ["Sci-Fi"], fast=False)
+            client.extract_intent("협력 게임", ["Cooperative Game"], ["Sci-Fi"], fast=True)
+        self.assertEqual(
+            seen,
+            [
+                (gemini.EXTRACT_MODEL, "LOW", gemini.EXTRACT_TIMEOUT_SECONDS, gemini.EXTRACT_RETRY_ATTEMPTS),
+                (gemini.EXTRACT_FAST_MODEL, "MINIMAL", gemini.EXTRACT_TIMEOUT_SECONDS, 1),
+            ],
+        )
+
+    def test_embed_query_uses_short_timeout_while_documents_keep_default(self):
+        client = gemini.GoogleGeminiClient.__new__(gemini.GoogleGeminiClient)
+        seen = []
+
+        def fake_embed(texts, *, timeout_seconds=gemini.TIMEOUT_SECONDS, retry_attempts=None):
+            seen.append((len(texts), timeout_seconds, retry_attempts))
+            return gemini.np.ones((len(texts), gemini.EMBED_DIM), dtype=gemini.np.float32)
+
+        client._embed = fake_embed
+        client.embed_query("co-op")
+        client.embed_queries(["a", "b"])
+        client.embed_documents([("Catan", "Trade")])
+        self.assertEqual(
+            seen,
+            [
+                (1, gemini.EMBED_TIMEOUT_SECONDS, gemini.EMBED_RETRY_ATTEMPTS),
+                (2, gemini.EMBED_TIMEOUT_SECONDS, gemini.EMBED_RETRY_ATTEMPTS),
+                (1, gemini.TIMEOUT_SECONDS, None),
+            ],
+        )
+
     def test_record_usage_tracks_cached_and_thoughts_tokens(self):
         from types import SimpleNamespace as NS
 

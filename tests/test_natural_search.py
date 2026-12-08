@@ -1208,5 +1208,148 @@ class ReverseRagAndEditableFiltersTest(unittest.TestCase):
         self.assertEqual(self.fake.calls, [])
 
 
+class DeadlineAndFallbackTest(unittest.TestCase):
+    """11초 전체 예산 내 단계별 폴백·강등·시간 초과 처리 검증."""
+
+    def setUp(self):
+        self._client = gemini._client
+        self._index = ns._index
+        self._orig = (
+            ns.SEARCH_WALL_SECONDS,
+            ns.EXTRACT_WALL_SECONDS,
+            ns.EXTRACT_FALLBACK_WALL_SECONDS,
+            ns.EMBED_WALL_SECONDS,
+            ns.RERANK_WALL_SECONDS,
+            ns.SLOW_RERANK_MIN_SECONDS,
+            ns.RERANK_MIN_SECONDS,
+            ns.WEB_WALL_SECONDS,
+            ns.WEB_RESERVE_SECONDS,
+            ns.WEB_MIN_SECONDS,
+        )
+        ns.clear_caches()
+        e0 = np.zeros(8, dtype=np.float32)
+        e0[0] = 1.0
+        self.fake = FakeGeminiClient(
+            intent=QueryIntent("co-op", include_mechanics=("Cooperative Game",)), query_vector=e0
+        )
+        set_client(self.fake)
+        ns.set_index(make_index(idx_of("Pandemic")))
+
+    def tearDown(self):
+        gemini._client = self._client
+        ns._index = self._index
+        (
+            ns.SEARCH_WALL_SECONDS,
+            ns.EXTRACT_WALL_SECONDS,
+            ns.EXTRACT_FALLBACK_WALL_SECONDS,
+            ns.EMBED_WALL_SECONDS,
+            ns.RERANK_WALL_SECONDS,
+            ns.SLOW_RERANK_MIN_SECONDS,
+            ns.RERANK_MIN_SECONDS,
+            ns.WEB_WALL_SECONDS,
+            ns.WEB_RESERVE_SECONDS,
+            ns.WEB_MIN_SECONDS,
+        ) = self._orig
+        ns.clear_caches()
+
+    def test_extract_timeout_falls_back_to_fast_model_without_caching_intent(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        fast_intent = QueryIntent("co-op fallback", include_mechanics=("Cooperative Game",))
+
+        def extract(query, mech, theme, fast=False):
+            self.fake.extract_fast_flags.append(bool(fast))
+            if not fast:
+                release.wait(2.0)
+                return QueryIntent("slow")
+            return fast_intent
+
+        self.fake.extract_intent = extract
+        ns.EXTRACT_WALL_SECONDS = 0.05
+        r = search_full("협력 게임", 4, 60)
+        self.assertEqual(len(r.games), 5)
+        self.assertTrue(r.fallback)
+        self.assertEqual(r.fallback_reason, "extract_timeout_fast")
+        self.assertEqual(self.fake.extract_fast_flags, [False, True])
+        # 폴백 의도는 캐시하지 않아 다음 검색에서 기본 모델을 다시 시도한다
+        self.assertIsNone(ns._intent_cache.get("협력 게임"))
+
+    def test_extract_double_failure_falls_back_to_raw_query_embedding(self):
+        def failing_extract(query, mech, theme, fast=False):
+            self.fake.extract_fast_flags.append(bool(fast))
+            raise gemini.GeminiError("extract down")
+
+        self.fake.extract_intent = failing_extract
+        r = search_full("co-op puzzle", 4, 60)
+        self.assertEqual(len(r.games), 5)
+        self.assertTrue(r.fallback)
+        self.assertEqual(r.fallback_reason, "extract_error_raw")
+        self.assertEqual(self.fake.extract_fast_flags, [False, True])
+        self.assertIsNone(ns._intent_cache.get("co-op puzzle"))
+
+    def test_slow_rerank_downgrades_to_fast_when_remaining_budget_is_tight(self):
+        self.fake.intent = QueryIntent(
+            "peaceful game", include_mechanics=("Cooperative Game",), avoid=("direct conflict",)
+        )
+        ns.SEARCH_WALL_SECONDS = 2.0
+        ns.SLOW_RERANK_MIN_SECONDS = 3.2
+        ns.RERANK_MIN_SECONDS = 0.5
+        r = search_full("갈등 없는 협력 게임", 4, 120)
+        self.assertEqual(len(r.games), 5)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], True)
+        self.assertTrue(r.fallback)
+        self.assertEqual(r.fallback_reason, "rerank_fast_downgrade")
+        # 강등된 재순위 결과는 캐시하지 않는다
+        self.assertIsNone(ns._rerank_cache.get(("갈등 없는 협력 게임", 4, 0, 120)))
+
+    def test_rerank_skipped_when_remaining_budget_below_minimum(self):
+        ns.SEARCH_WALL_SECONDS = 0.3
+        ns.RERANK_MIN_SECONDS = 1.0
+        r = search_full("co-op", 4, 60)
+        self.assertEqual(len(r.games), 5)
+        self.assertEqual(self.fake.rerank_fast_flags, [])
+        self.assertTrue(r.fallback)
+        self.assertEqual(r.fallback_reason, "rerank_skipped_deadline")
+
+    def test_needs_web_uses_fast_rerank_when_no_avoid(self):
+        self.fake.intent = QueryIntent("award winners", needs_web=True)
+        r = search_full("수상작", 4, 120, allow_web=False)
+        self.assertEqual(len(r.games), 5)
+        self.assertEqual(self.fake.rerank_fast_flags[-1], True)
+
+    def test_web_skipped_when_budget_too_tight(self):
+        self.fake.intent = QueryIntent("award winners", needs_web=True)
+        ns.SEARCH_WALL_SECONDS = 1.5
+        ns.WEB_RESERVE_SECONDS = 1.0
+        ns.WEB_MIN_SECONDS = 1.0
+        r = search_full("수상작", 4, 120, allow_web=True)
+        self.assertEqual(len(r.games), 5)
+        self.assertIsNone(r.web)
+        self.assertEqual([c for c in self.fake.calls if c[0] == "web_search"], [])
+        self.assertTrue(r.fallback)
+        self.assertIn("web_skipped_deadline", r.fallback_reason or "")
+
+    def test_total_timeout_raises_gemini_timeout_error_when_no_signal(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_extract(query, mech, theme, fast=False):
+            release.wait(2.0)
+            return QueryIntent(query)
+
+        def slow_embed(text):
+            release.wait(2.0)
+            return np.ones(8, dtype=np.float32)
+
+        self.fake.extract_intent = slow_extract
+        self.fake.embed_query = slow_embed
+        self.fake.embed_queries = lambda texts: (release.wait(2.0), np.ones((len(texts), 8), dtype=np.float32))[1]
+        ns.SEARCH_WALL_SECONDS = 0.25
+        ns.EXTRACT_WALL_SECONDS = 0.05
+        ns.EMBED_WALL_SECONDS = 0.05
+        with self.assertRaises(gemini.GeminiTimeoutError):
+            search_full("co-op", 4, 60)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -154,6 +154,7 @@ export interface NaturalSearchResponse {
   filters?: NaturalSearchFilters | null;
   suggested_game?: GameSummary | null;
   redirect_to_game?: boolean;
+  fallback?: boolean;
 }
 
 // 플레이 시간 구간 (단위: 분). 예) { min: 30, max: 60 } = 0.5 ~ 1 hr

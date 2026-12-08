@@ -1,6 +1,7 @@
 """자연어 검색 엔진: Gemini 의도 추출 + 임베딩 유사도 + 태그 일치 + 평점."""
 
 import concurrent.futures
+import inspect
 import os
 import re
 import threading
@@ -62,10 +63,25 @@ PROFILE_DOC_VERSION = 1
 SHORTLIST_SIZE = 18
 # Reverse-RAG 후보가 DB에 이 개수 이상 매칭되면 경량 재순위 모델로 빠르게 처리한다
 RERANK_CANDIDATE_FAST_MIN = 3
-# Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다
-RERANK_WALL_SECONDS = 15
+# 자연어 검색 전체 벽시계 예산 (네트워크·직렬화 여유 포함 사용자 체감 11초 이내 목표)
+SEARCH_WALL_SECONDS = 10.2
+# 1단계 의도 추출(gemini-4-hydrogen) 벽시계 상한: 초과·실패 시 경량 모델로 즉시 폴백
+EXTRACT_WALL_SECONDS = 6.0
+# 1단계 경량 모델(flash-lite) 폴백 상한
+EXTRACT_FALLBACK_WALL_SECONDS = 2.2
+# 임베딩 벽시계 상한
+EMBED_WALL_SECONDS = 2.5
+# Gemini API 는 10초 미만 deadline 을 거부하므로 재정렬의 상한은 벽시계로 직접 건다 (남은 전체 예산 내로 추가 절삭)
+RERANK_WALL_SECONDS = 5.0
+# 남은 예산이 이보다 적으면 느린 재순위(gemini-3.8-flash) 대신 경량 재순위(flash-lite)로 자동 강등
+SLOW_RERANK_MIN_SECONDS = 3.2
+# 남은 예산이 이보다 적으면 재순위를 건너뛰고 MMR 점수 순위를 즉시 반환
+RERANK_MIN_SECONDS = 1.0
 # 웹 검색 벽시계 상한 (SDK deadline 은 10초 이상이어야 하므로 직접 건다)
 WEB_WALL_SECONDS = gemini.WEB_TIMEOUT_SECONDS
+# 웹 검색 실행 시 이후 재순위를 위해 남겨 둘 최소 여유 시간 및 웹 검색 최소 허용 시간
+WEB_RESERVE_SECONDS = 1.8
+WEB_MIN_SECONDS = 1.0
 # 웹 근거 id 가 이 개수 이상 필터를 통과하면 필수 조건, 미만이면 태그 하나로 쓴다
 WEB_HARD_MIN = 5
 WEB_WEAK_MIN = 3  # 웹 검색 성공 시 페이지의 웹 확인 게임이 이보다 적으면 약한 일치
@@ -81,6 +97,8 @@ RANKING_COPY = {
     "rating": "Ranked by BGG rating.",
     "newest": "Ranked by release year.",
 }
+_extract_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="extract")
+_embed_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="embed")
 _rerank_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="rerank")
 _web_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="web")
 
@@ -99,6 +117,8 @@ class NaturalResult:
     web: dict | None = None
     filters: dict | None = None
     timings_ms: dict[str, float] | None = None
+    fallback: bool = False
+    fallback_reason: str | None = None
 
 
 @dataclass
@@ -450,22 +470,85 @@ def sanitize_intent(intent: gemini.QueryIntent, raw_query: str) -> gemini.QueryI
     )
 
 
-def _get_intent(client, query: str) -> gemini.QueryIntent:
+def _supports_fast_arg(fn) -> bool:
+    try:
+        return "fast" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _get_intent(
+    client, query: str, deadline: float | None = None
+) -> tuple[gemini.QueryIntent, str | None, bool]:
+    """(QueryIntent, fallback_reason, raw_fallback) 반환.
+    1차 모델(gemini-4-hydrogen)이 시간 초과·오류이면 경량 모델(flash-lite)로 즉시 폴백하고,
+    그마저 실패·초과하면 원문 임베딩 전용 의도(raw_fallback=True)로 강등한다.
+    폴백 의도는 캐시하지 않아 다음 검색에서 정상 모델을 다시 시도한다."""
     key = query.strip().lower()
     cached = _intent_cache.get(key)
     if cached is not None:
-        return cached
-    gemini.charge()
-    raw = client.extract_intent(
-        query, [str(n) for n in eng.mechanics.names], [str(n) for n in eng.themes.names]
+        return cached, None, False
+
+    mech_names = [str(n) for n in eng.mechanics.names]
+    theme_names = [str(n) for n in eng.themes.names]
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+    primary_timeout = (
+        EXTRACT_WALL_SECONDS if remaining is None else min(EXTRACT_WALL_SECONDS, max(0.05, remaining))
     )
-    intent = sanitize_intent(raw, query)
-    _intent_cache.put(key, intent)
-    return intent
+
+    gemini.charge()
+    primary_timed_out = False
+    future = _extract_pool.submit(client.extract_intent, query, mech_names, theme_names)
+    try:
+        raw = future.result(timeout=primary_timeout)
+        intent = sanitize_intent(raw, query)
+        _intent_cache.put(key, intent)
+        return intent, None, False
+    except gemini.BudgetExceeded:
+        raise
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        primary_timed_out = True
+    except gemini.GeminiError:
+        pass
+
+    # 1차 폴백: 경량 모델(gemini-3.5-flash-lite MINIMAL)로 빠르게 구조화 의도 추출
+    if _supports_fast_arg(client.extract_intent):
+        rem = None if deadline is None else deadline - time.monotonic()
+        if rem is None or rem >= 1.5:
+            fb_timeout = (
+                EXTRACT_FALLBACK_WALL_SECONDS
+                if rem is None
+                else min(EXTRACT_FALLBACK_WALL_SECONDS, max(0.1, rem - 0.8))
+            )
+            gemini.charge()
+            fb_future = _extract_pool.submit(
+                client.extract_intent, query, mech_names, theme_names, fast=True
+            )
+            try:
+                raw = fb_future.result(timeout=fb_timeout)
+                reason = "extract_timeout_fast" if primary_timed_out else "extract_error_fast"
+                return sanitize_intent(raw, query), reason, False
+            except gemini.BudgetExceeded:
+                raise
+            except concurrent.futures.TimeoutError:
+                fb_future.cancel()
+                primary_timed_out = True
+            except gemini.GeminiError:
+                pass
+
+    # 2차 폴백: 원문 질의를 그대로 임베딩 검색에 사용 (임베딩까지 실패하면 상위에서 503/504 반환)
+    reason = "extract_timeout_raw" if primary_timed_out else "extract_error_raw"
+    return sanitize_intent(gemini.QueryIntent(search_text=query), query), reason, True
 
 
 def _get_query_vector(
-    client, search_text: str, dim: int, raw_query: str = "", use_raw: bool = True
+    client,
+    search_text: str,
+    dim: int,
+    raw_query: str = "",
+    use_raw: bool = True,
+    deadline: float | None = None,
 ) -> np.ndarray:
     raw_clean = raw_query.strip()
     use_dual = (
@@ -479,9 +562,19 @@ def _get_query_vector(
     cached = _vector_cache.get(cache_key)
     if cached is not None:
         return cached
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining <= 0.05:
+        raise gemini.GeminiTimeoutError("Embedding deadline exceeded")
+    emb_timeout = EMBED_WALL_SECONDS if remaining is None else min(EMBED_WALL_SECONDS, remaining)
     gemini.charge()
     if use_dual:
-        vecs = np.asarray(client.embed_queries([search_text, raw_clean]), dtype=np.float32)
+        future = _embed_pool.submit(client.embed_queries, [search_text, raw_clean])
+        try:
+            raw_vecs = future.result(timeout=emb_timeout)
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            raise gemini.GeminiTimeoutError("Gemini embedding timed out") from exc
+        vecs = np.asarray(raw_vecs, dtype=np.float32)
         if vecs.shape != (2, dim):
             raise gemini.GeminiError(f"Unexpected query vector shape {vecs.shape}")
         vec = (1.0 - RAW_QUERY_VECTOR_WEIGHT) * vecs[0] + RAW_QUERY_VECTOR_WEIGHT * vecs[1]
@@ -489,7 +582,13 @@ def _get_query_vector(
         if norm > 0:
             vec = (vec / norm).astype(np.float32)
     else:
-        vec = np.asarray(client.embed_query(search_text), dtype=np.float32)
+        future = _embed_pool.submit(client.embed_query, search_text)
+        try:
+            raw_vec = future.result(timeout=emb_timeout)
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            raise gemini.GeminiTimeoutError("Gemini embedding timed out") from exc
+        vec = np.asarray(raw_vec, dtype=np.float32)
         if vec.shape != (dim,):
             raise gemini.GeminiError(f"Unexpected query vector shape {vec.shape}")
     _vector_cache.put(cache_key, vec)
@@ -645,10 +744,19 @@ def natural_search(
         raise RuntimeError("Natural language search is not available")
 
     t_start = time.perf_counter()
+    deadline = time.monotonic() + SEARCH_WALL_SECONDS
     extract_ms = 0.0
     web_ms = 0.0
     embed_ms = 0.0
     rerank_ms = 0.0
+    fallback_reasons: list[str] = []
+
+    def _mark_fallback(reason: str) -> None:
+        if reason and reason not in fallback_reasons:
+            fallback_reasons.append(reason)
+
+    def _fallback_summary() -> tuple[bool, str | None]:
+        return bool(fallback_reasons), (",".join(fallback_reasons) if fallback_reasons else None)
 
     def _timings() -> dict[str, float]:
         return {
@@ -661,8 +769,10 @@ def natural_search(
 
     mode = popularity_mode if popularity_mode in POPULARITY_MODES else "all"
     t0 = time.perf_counter()
-    intent = _get_intent(client, query)
+    intent, extract_fb, raw_fallback = _get_intent(client, query, deadline=deadline)
     extract_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    if extract_fb:
+        _mark_fallback(extract_fb)
     if filter_overrides:
         intent = apply_filter_overrides(intent, filter_overrides, query)
     active_filters = serialize_filters(intent)
@@ -713,24 +823,38 @@ def natural_search(
     web_ids: frozenset[int] = frozenset()
     web_info: dict | None = None
     prefetched_vec: np.ndarray | None = None
+    embed_timed_out = False
     if use_web:
-        t_web = time.perf_counter()
-        web_future = _web_pool.submit(web_search.lookup, intent.web_query or query)
-        web_deadline = time.monotonic() + WEB_WALL_SECONDS
-        if intent.search_text and not sort_column:
-            t_emb = time.perf_counter()
-            try:
-                prefetched_vec = _get_query_vector(
-                    client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
-                )
-            except Exception:
-                web_future.cancel()
-                raise
-            embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
-        found = _collect_web_lookup(web_future, web_deadline)
-        web_ms = round((time.perf_counter() - t_web) * 1000.0, 1)
-        if found is not None:
-            web_ids, web_info = found
+        available_web = deadline - time.monotonic() - WEB_RESERVE_SECONDS
+        if available_web < WEB_MIN_SECONDS:
+            _mark_fallback("web_skipped_deadline")
+        else:
+            t_web = time.perf_counter()
+            web_future = _web_pool.submit(web_search.lookup, intent.web_query or query)
+            web_deadline = time.monotonic() + min(WEB_WALL_SECONDS, available_web)
+            if intent.search_text and not sort_column:
+                t_emb = time.perf_counter()
+                try:
+                    prefetched_vec = _get_query_vector(
+                        client,
+                        intent.search_text,
+                        index.vectors.shape[1],
+                        raw_query=query,
+                        use_raw=not has_negation,
+                        deadline=deadline,
+                    )
+                except gemini.GeminiTimeoutError:
+                    embed_timed_out = True
+                except Exception:
+                    web_future.cancel()
+                    raise
+                embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
+            found, web_timed_out = _collect_web_lookup_status(web_future, web_deadline)
+            web_ms = round((time.perf_counter() - t_web) * 1000.0, 1)
+            if web_timed_out:
+                _mark_fallback("web_timeout")
+            if found is not None:
+                web_ids, web_info = found
 
     # 키워드가 프로필 메타데이터(시리즈·제작자·국가)에 걸리는 후보가 충분하면(META_HARD_MIN 시리즈 이상 또는 순위 질의)
     # 필수 조건으로 쓰고, 적으면 소프트 가점 + 후보 상단 고정으로 넘겨 전체 후보가 붕괴하는 것을 막는다.
@@ -821,22 +945,41 @@ def natural_search(
     # 부정·제외 조건이 있는 질의는 원문의 부정어가 밀집 벡터를 오염시키므로 긍정 search_text만 임베딩한다
     embedding = None
     if intent.search_text and not (sort_column and exact_applied and not include_total and not intent.terms):
+        query_vec: np.ndarray | None = None
         if prefetched_vec is not None:
             query_vec = prefetched_vec
-        else:
+        elif not embed_timed_out:
             t_emb = time.perf_counter()
-            query_vec = _get_query_vector(
-                client, intent.search_text, index.vectors.shape[1], raw_query=query, use_raw=not has_negation
-            )
+            try:
+                query_vec = _get_query_vector(
+                    client,
+                    intent.search_text,
+                    index.vectors.shape[1],
+                    raw_query=query,
+                    use_raw=not has_negation,
+                    deadline=deadline,
+                )
+            except gemini.GeminiTimeoutError:
+                embed_timed_out = True
             embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
-        raw = index.vectors[cand_idx] @ query_vec
-        if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
-            pos = index.profile_pos[cand_idx]
-            has = pos >= 0
-            if has.any():
-                prof_cos = index.profile_vectors[pos[has]] @ query_vec
-                raw[has] = (1 - PROFILE_VECTOR_WEIGHT) * raw[has] + PROFILE_VECTOR_WEIGHT * prof_cos
-        embedding = _normalize_embedding(raw)
+        if query_vec is None and embed_timed_out:
+            # 의도 추출이 성공해 태그·단어·후보·정렬 신호가 있으면 임베딩 없이 진행하고,
+            # 원문 폴백이거나 다른 질의 신호가 전혀 없으면 504 시간 초과로 응답한다
+            has_structured_signal = bool(
+                include_total or intent.terms or intent.candidate_titles or sort_column or web_ids
+            )
+            if raw_fallback or not has_structured_signal:
+                raise gemini.GeminiTimeoutError("Natural language search timed out")
+            _mark_fallback("embed_timeout")
+        if query_vec is not None:
+            raw = index.vectors[cand_idx] @ query_vec
+            if index.profile_vectors is not None and PROFILE_VECTOR_WEIGHT > 0:
+                pos = index.profile_pos[cand_idx]
+                has = pos >= 0
+                if has.any():
+                    prof_cos = index.profile_vectors[pos[has]] @ query_vec
+                    raw[has] = (1 - PROFILE_VECTOR_WEIGHT) * raw[has] + PROFILE_VECTOR_WEIGHT * prof_cos
+            embedding = _normalize_embedding(raw)
 
     word = _word_score(cand_idx, intent.terms)
     parts = [(w, v) for w, v in (
@@ -879,17 +1022,22 @@ def natural_search(
             result = None
         else:
             t_rr = time.perf_counter()
-            result = _get_rerank(
+            want_fast = _use_fast_rerank(intent)
+            result, rr_fb = _get_rerank(
                 query, players, max_time, cand_idx[shortlist], bool(exclude_ids),
                 web_ids=web_ids, use_cache=not use_web, min_time=min_time,
-                fast=_use_fast_rerank(intent),
+                fast=want_fast,
                 cache_extra=(
                     ()
                     if mode == "all" and not filter_overrides
                     else (mode, _override_fingerprint(filter_overrides))
                 ),
+                deadline=deadline,
+                allow_cache_write=not raw_fallback,
             )
             rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 1)
+            if rr_fb:
+                _mark_fallback(rr_fb)
         if result is None:  # 재정렬 생략 또는 실패 -> 기존 순서
             picked = ordered[eng.diversify(cand_idx[ordered], score[ordered], top_n)]
         else:
@@ -917,7 +1065,11 @@ def natural_search(
         record["SortedBy"] = intent.sort
         results.append(record)
     shortlist_ids = [int(b) for b in df["BGGId"].to_numpy()[cand_idx[shortlist]]]
-    return NaturalResult(results, interpretation, weak_match, shortlist_ids, web_info, active_filters, _timings())
+    is_fallback, fb_reason = _fallback_summary()
+    return NaturalResult(
+        results, interpretation, weak_match, shortlist_ids, web_info, active_filters, _timings(),
+        fallback=is_fallback, fallback_reason=fb_reason,
+    )
 
 
 def _build_shortlist(
@@ -975,14 +1127,23 @@ def _empty_result(filters: dict | None = None, timings_ms: dict[str, float] | No
     return NaturalResult([], None, False, [], None, filters, timings_ms)
 
 
-def _collect_web_lookup(future: concurrent.futures.Future, deadline: float):
-    """진행 중인 웹 검색 결과를 deadline까지 기다린다. 실패·시간 초과면 None"""
+def _collect_web_lookup_status(future: concurrent.futures.Future, deadline: float):
+    """진행 중인 웹 검색 결과를 deadline까지 기다린다. (결과 또는 None, 시간 초과 여부) 반환."""
     remaining = max(0.0, deadline - time.monotonic())
     try:
-        return future.result(timeout=remaining)
-    except Exception:  # 시간 초과 포함: 웹 검색 실패는 건너뛴다
+        return future.result(timeout=remaining), False
+    except concurrent.futures.TimeoutError:
         future.cancel()
-        return None
+        return None, True
+    except Exception:
+        future.cancel()
+        return None, False
+
+
+def _collect_web_lookup(future: concurrent.futures.Future, deadline: float):
+    """진행 중인 웹 검색 결과를 deadline까지 기다린다. 실패·시간 초과면 None"""
+    found, _ = _collect_web_lookup_status(future, deadline)
+    return found
 
 
 def _web_lookup(query: str):
@@ -992,12 +1153,12 @@ def _web_lookup(query: str):
 
 
 def _use_fast_rerank(intent: gemini.QueryIntent) -> bool:
-    """자유 형식 제외(avoid)가 없는 질의에서 구체적 태그/키워드가 있거나,
+    """자유 형식 제외(avoid)가 없는 질의에서 구체적 태그/키워드·웹 근거 질의이거나,
     1단계 gemini-4-hydrogen의 Reverse-RAG 후보가 DB에 충분히 매칭되면 경량 모델(flash-lite MINIMAL)로 빠르게 재순위한다.
     자유 부정어(avoid)가 있거나 후보 매칭이 부족한 까다로운 질의만 풀 모델(RERANK_MODEL)로 에스컬레이션한다."""
     if intent.avoid:
         return False
-    if intent.include_mechanics or intent.include_themes or intent.keywords:
+    if intent.include_mechanics or intent.include_themes or intent.keywords or intent.needs_web:
         return True
     return len(_match_candidate_ids(intent.candidate_titles)) >= RERANK_CANDIDATE_FAST_MIN
 
@@ -1006,17 +1167,28 @@ def _get_rerank(
     query: str, players: int, max_time: int | None, rows: np.ndarray, refresh: bool,
     web_ids: frozenset[int] = frozenset(), use_cache: bool = True, min_time: int = 0,
     fast: bool = False, cache_extra: tuple = (),
+    deadline: float | None = None, allow_cache_write: bool = True,
 ):
-    """캐시된 재정렬 결과 또는 새 호출. 실패·시간 초과면 None (캐시하지 않는다).
-    첫 페이지(exclude_ids 없음)만 저장하고, 새로고침은 저장된 결과를 재사용한다.
-    웹 검색 질의는 캐시를 읽지도 쓰지도 않는다 (근거 결과 저장 금지).
-    캐시 키에 시간 구간 전체와 인기도·필터 오버라이드가 들어가야 다른 조건의 후보 순서를 재사용하지 않는다."""
+    """(캐시된 또는 새 재정렬 결과 | None, fallback_reason | None) 반환.
+    남은 전체 예산이 부족하면 느린 재순위를 경량 모델로 자동 강등하거나 재순위를 건너뛰어
+    전체 검색 시간이 11초를 넘기지 않도록 보장한다."""
     base_key = (query.strip().lower(), players, min_time, max_time)
     key = base_key if not cache_extra else (*base_key, cache_extra)
     if use_cache:
         cached = _rerank_cache.get(key)
         if cached is not None:
-            return cached
+            return cached, None
+
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining < RERANK_MIN_SECONDS:
+        return None, "rerank_skipped_deadline"
+
+    downgraded = False
+    if not fast and remaining is not None and remaining < SLOW_RERANK_MIN_SECONDS:
+        fast = True
+        downgraded = True
+
+    timeout = RERANK_WALL_SECONDS if remaining is None else min(RERANK_WALL_SECONDS, remaining)
     kwargs: dict = {"players": players, "max_time": max_time, "min_time": min_time}
     if web_ids:
         kwargs["web_ids"] = web_ids
@@ -1024,13 +1196,16 @@ def _get_rerank(
         kwargs["fast"] = True
     future = _rerank_pool.submit(rerank.rerank, query, [int(r) for r in rows], **kwargs)
     try:
-        result = future.result(timeout=RERANK_WALL_SECONDS)
-    except Exception:  # GeminiError·시간 초과 포함: 재정렬 실패는 기존 순서로 대체
+        result = future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
         future.cancel()
-        return None
-    if use_cache and not refresh:
+        return None, "rerank_timeout"
+    except Exception:  # GeminiError 포함: 재정렬 실패는 기존 순서로 대체
+        future.cancel()
+        return None, "rerank_error"
+    if use_cache and allow_cache_write and not refresh and not downgraded:
         _rerank_cache.put(key, result)
-    return result
+    return result, ("rerank_fast_downgrade" if downgraded else None)
 
 
 def _compose_page(

@@ -62,7 +62,16 @@ class NaturalApiTest(unittest.TestCase):
         body = r.json()
         self.assertEqual(
             set(body),
-            {"games", "interpretation", "weak_match", "web", "filters", "suggested_game", "redirect_to_game"},
+            {
+                "games",
+                "interpretation",
+                "weak_match",
+                "web",
+                "filters",
+                "suggested_game",
+                "redirect_to_game",
+                "fallback",
+            },
         )
         self.assertEqual(body["interpretation"], "Read as: fake.")
         self.assertIs(body["weak_match"], False)
@@ -70,6 +79,8 @@ class NaturalApiTest(unittest.TestCase):
         self.assertEqual(body["filters"]["include_mechanics"], ["Cooperative Game"])
         self.assertIsNone(body["suggested_game"])
         self.assertIs(body["redirect_to_game"], False)
+        self.assertIs(body["fallback"], False)
+        self.assertIn("total;dur=", r.headers.get("Server-Timing", ""))
 
     def test_explicit_similar_query_redirects_without_gemini(self):
         r = client.post(
@@ -95,9 +106,18 @@ class NaturalApiTest(unittest.TestCase):
 
     def test_rerank_failure_still_200(self):
         self.fake.rerank_error = GeminiError("boom")
-        body = client.post("/search/natural", json=BODY).json()
+        r = client.post("/search/natural", json=BODY)
+        body = r.json()
         self.assertEqual(len(body["games"]), 5)
         self.assertIsNone(body["interpretation"])
+        self.assertIs(body["fallback"], True)
+        self.assertIn('fallback;desc="rerank_error"', r.headers.get("Server-Timing", ""))
+
+    def test_timeout_error_returns_504(self):
+        self.fake.error = gemini.GeminiTimeoutError("timed out")
+        r = client.post("/search/natural", json=BODY)
+        self.assertEqual(r.status_code, 504)
+        self.assertEqual(r.json()["detail"], "Natural language search timed out")
 
     def test_validation(self):
         for q, p, t in [(" ", 4, 60), ("x" * 301, 4, 60), ("q", 0, 60), ("q", 4, 0)]:

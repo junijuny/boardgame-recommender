@@ -1,11 +1,12 @@
 
+import logging
 import os
 import threading
 from contextlib import asynccontextmanager
 from functools import cache
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -88,6 +89,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="BoardGame Recommender API", lifespan=lifespan)
+logger = logging.getLogger("boardgame.natural_search")
 
 # 장르별 대표 게임은 서버 시작 시 한 번만 계산
 GENRE_LIST = build_genres(df, mechanics)
@@ -116,6 +118,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
+    expose_headers=["Server-Timing"],
 )
 
 
@@ -309,8 +312,30 @@ def recommend_games(request: RecommendRequest):
         )
 
 
+def _format_server_timing(
+    timings_ms: dict[str, float] | None, fallback_reason: str | None = None
+) -> str:
+    if not timings_ms:
+        return ""
+    parts = [
+        f"{name};dur={timings_ms[key]:.1f}"
+        for name, key in (
+            ("extract", "extract_ms"),
+            ("web", "web_ms"),
+            ("embed", "embed_ms"),
+            ("rerank", "rerank_ms"),
+            ("total", "total_ms"),
+        )
+        if key in timings_ms
+    ]
+    if fallback_reason:
+        safe_desc = fallback_reason.replace('"', "")
+        parts.append(f'fallback;desc="{safe_desc}"')
+    return ", ".join(parts)
+
+
 @app.post("/search/natural")
-def search_natural(body: NaturalSearchRequest, request: Request):
+def search_natural(body: NaturalSearchRequest, request: Request, response: Response):
     query = body.query.strip()
 
     if not query:
@@ -367,6 +392,7 @@ def search_natural(body: NaturalSearchRequest, request: Request):
             "filters": None,
             "suggested_game": suggested_game,
             "redirect_to_game": True,
+            "fallback": False,
         }
 
     try:
@@ -381,10 +407,28 @@ def search_natural(body: NaturalSearchRequest, request: Request):
             filter_overrides=body.filter_overrides,
             skip_rerank=body.skip_rerank,
         )
+    except gemini.GeminiTimeoutError:
+        logger.warning("natural_search timed out (skip_rerank=%s)", body.skip_rerank)
+        raise HTTPException(
+            status_code=504,
+            detail="Natural language search timed out"
+        )
     except gemini.GeminiError:
         raise HTTPException(
             status_code=503,
             detail="Natural language search is temporarily unavailable"
+        )
+
+    server_timing = _format_server_timing(result.timings_ms, result.fallback_reason)
+    if server_timing:
+        response.headers["Server-Timing"] = server_timing
+    total_ms = (result.timings_ms or {}).get("total_ms", 0.0)
+    if result.fallback or total_ms >= 8000.0:
+        logger.info(
+            "natural_search timings=%s fallback=%s reason=%s",
+            result.timings_ms,
+            result.fallback,
+            result.fallback_reason,
         )
 
     if not result.games:
@@ -401,6 +445,7 @@ def search_natural(body: NaturalSearchRequest, request: Request):
         "filters": result.filters,
         "suggested_game": suggested_game,
         "redirect_to_game": False,
+        "fallback": bool(result.fallback),
     }
 
 

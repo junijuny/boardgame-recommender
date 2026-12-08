@@ -41,19 +41,37 @@ export function ServerWakeNotice() {
 interface ErrorNoticeProps {
   message: string;
   onRetry?: () => void;
+  retryLabel?: string;
+  onSecondary?: () => void;
+  secondaryLabel?: string;
 }
 
-export function ErrorNotice({ message, onRetry }: ErrorNoticeProps) {
+export function ErrorNotice({
+  message,
+  onRetry,
+  retryLabel = "Try again",
+  onSecondary,
+  secondaryLabel,
+}: ErrorNoticeProps) {
   return (
     <div role="alert" className="flex max-w-160 flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-danger/40 bg-danger/10 px-5 py-4 text-danger">
       <p className="flex flex-1 items-start gap-2">
         <CircleAlert className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
         {message}
       </p>
-      {onRetry && (
-        <button type="button" onClick={onRetry} className={clsx("min-h-11 rounded-lg px-2 font-bold underline", focusRing)}>
-          Try again
-        </button>
+      {(onRetry || (onSecondary && secondaryLabel)) && (
+        <div className="flex flex-wrap items-center gap-2">
+          {onSecondary && secondaryLabel && (
+            <button type="button" onClick={onSecondary} className={clsx("min-h-11 rounded-lg border border-danger/40 bg-card/80 px-3 font-bold transition-colors hover:bg-card", focusRing)}>
+              {secondaryLabel}
+            </button>
+          )}
+          {onRetry && (
+            <button type="button" onClick={onRetry} className={clsx("min-h-11 rounded-lg px-2 font-bold underline", focusRing)}>
+              {retryLabel}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

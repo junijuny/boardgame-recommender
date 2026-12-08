@@ -32,7 +32,7 @@ flowchart LR
 
 ### 1. 질의 이해
 
-`gemini-4-hydrogen`(`ThinkingLevel.LOW`, `EXTRACT_MAX_TOKENS=4096`)가 검색어를 다음 조건으로 바꿈. 인원·시간은 화면 값만 사용함.
+`gemini-4-hydrogen`(`ThinkingLevel.LOW`, `EXTRACT_MAX_TOKENS=4096`, 벽시계 상한 `6.0초`, SDK 타임아웃 `10초`, 재시도 없음)가 검색어를 다음 조건으로 바꿈. 인원·시간은 화면 값만 사용함. 1차 모델이 시간 초과하거나 오류를 내면 경량 모델(`gemini-3.5-flash-lite`, `MINIMAL`, 상한 `2.2초`)로 즉시 폴백하고, 그마저 실패하면 원문 질의 임베딩 전용 검색으로 강등해 전체 검색이 11초를 넘지 않게 함(폴백 의도는 캐시하지 않음).
 
 | 필드 | 의미 |
 | --- | --- |
@@ -89,9 +89,10 @@ flowchart LR
 ### 7. Gemini 재순위 (스마트 라우팅 & 즉시 재정렬)
 
 - 점수·Reverse-RAG 합집합 상위 후보 18개(`SHORTLIST_SIZE`)와 선택된 인원·시간(`Selected filters`)을 Gemini(`RERANK_MAX_TOKENS=4096`)에 넘겨 질문에 맞는 순서로 다시 정하고, 질문 해석 한 줄(`interpretation`, "Read as: ...")과 약한 일치 여부(`weak_match`)를 함께 돌려줌. 프롬프트 정적 규칙은 `system_instruction`으로 분리해 Implicit Context Caching을 활용하며, `rerank_facts`는 `None`·빈 배열 필드를 생략해 무손실 압축함. 프롬프트에 메커니즘 다양성, 일반 분위기 질의의 헤비 캠페인(`weight >= 3.5`) 상단 노출 방지, 이명·외국어판 중복 금지, 과장 표현 `weak_match` 의도 우선 규칙이 포함됨. 재순위 결과 뒤에 기존 순서를 이어 붙여 시리즈당 1개로 5개를 채움
-- **스마트 라우팅**: 자유 형식 제외(`avoid`)가 없는 질의 중 구체적 메커니즘·테마·키워드가 있거나 1단계 `gemini-4-hydrogen` Reverse-RAG 후보가 DB에 3개 이상(`RERANK_CANDIDATE_FAST_MIN`) 매칭되는 질의는 `gemini-3.5-flash-lite`(`MINIMAL`)로 빠르게(~0.8초) 재순위함. 자유 부정어(`avoid`)가 포함되거나 후보 매칭이 부족한 까다로운 질의만 `gemini-3.8-flash`(`LOW`)로 에스컬레이션해 정밀도와 다양성을 지킴
+- **스마트 라우팅**: 자유 형식 제외(`avoid`)가 없는 질의 중 구체적 메커니즘·테마·키워드·웹 근거(`needs_web`)가 있거나 1단계 `gemini-4-hydrogen` Reverse-RAG 후보가 DB에 3개 이상(`RERANK_CANDIDATE_FAST_MIN`) 매칭되는 질의는 `gemini-3.5-flash-lite`(`MINIMAL`)로 빠르게(~0.8초) 재순위함. 자유 부정어(`avoid`)가 포함되거나 후보 매칭이 부족한 까다로운 질의만 `gemini-3.8-flash`(`LOW`)로 에스컬레이션해 정밀도와 다양성을 지킴
+- **11초 전체 시간 예산 & 자동 강등**: 자연어 검색 전체를 `SEARCH_WALL_SECONDS=10.2초` 단일 예산으로 관리함(프론트엔드 `POST /search/natural` 요청도 11초 제한). 남은 예산이 `3.2초` 미만이면 느린 재순위를 경량 모델(`flash-lite`)로 자동 강등하고(캐시 미저장), `1.0초` 미만이면 재순위를 건너뛰고 MMR 로컬 점수 순위를 즉시 반환함. 웹 검색도 남은 예산(`WEB_RESERVE_SECONDS=1.8초` 확보) 안에서 최대 `5초`로 제한함. 폴백이 발생하면 응답의 `fallback: true`와 `Server-Timing` 헤더로 알리며, 화면은 안내와 "Retry full search" 버튼을 표시함. 콜드스타트·네트워크 장애 등으로 브라우저에서 11초를 넘기면 요청을 중단하고 "Try again"과 "Quick search"(`skip_rerank: true`) 조치를 제공함
 - **즉시 재정렬(`skip_rerank: true`)**: 사용자가 조건 칩을 끄거나 인기도 토글을 바꿀 때는 캐시된 의도·임베딩 벡터를 재사용하고 재순위를 생략해 추가 LLM 호출 없이(~50ms) MMR 로컬 재정렬 결과를 반환함. 원래 조건으로 `Reset filters`하거나 최초 인기도 모드로 되돌릴 때는 `skip_rerank: false`로 캐시된 재순위 결과를 그대로 복원함
-- 재순위 호출이 15초(`RERANK_WALL_SECONDS`) 안에 끝나지 않거나 실패하면 건너뛰고, 이때만 기존 점수 순서에서 MMR(다양성 재정렬)로 5개를 고름
+- 재순위 호출이 남은 예산(`RERANK_WALL_SECONDS=5초` 이내) 안에 끝나지 않거나 실패하면 건너뛰고, 이때만 기존 점수 순서에서 MMR(다양성 재정렬)로 5개를 고름
 - 결과는 질의·인원·시간 구간·인기도 모드·필터 오버라이드별로 캐시해 "Refresh"와 원복 시 다시 호출하지 않음
 - `weak_match`가 true면 화면이 "We couldn't find a close match. These are the nearest games."를 띄우고, `/explain`은 `weak_match`를 받아 이유 문장을 부드럽게 씀. 재순위 결과를 기존 순서로 채워야 했을 때도 true
 
@@ -193,6 +194,6 @@ uv run --env-file .env python -m backend.evaluate_natural --label <이름> --no-
 
 - 5단계: 전체 Hit@5 0.97 → **1.00**, Precision@5 0.53 → **0.58**, Recall@25 0.64 → **0.66**, `no_answer` 약한 일치 0.83 → **1.00** (정상 질의 오탐 0). 시리즈 중복률 0, 나쁜 게임 비율 0 유지
 - 2인 순위 질의(`Most popular two-player game`) Precision@5 0.60 → 1.00 / Recall@25 0.30 → 0.90, `"할머니, 할아버지"` Precision@5 0.20 → 1.00, `"A pirate-themed game"` Hit@5 0.00 → 1.00 개선
-- `SHORTLIST_SIZE` 18. 현재 운영 모델은 의도 추출(Reverse-RAG 포함)에 `gemini-4-hydrogen`(`LOW`), 일반 재순위·이유·웹 검색에 `gemini-3.5-flash-lite`(`MINIMAL`), 자유 부정어(`avoid`)·소수 후보 에스컬레이션 재순위에 `gemini-3.8-flash`(`LOW`)를 사용하며 `RERANK_WALL_SECONDS`는 15초로 설정 (40개 질의 벤치마크 기준 Hit@5 **1.00**, Precision@5 **0.62**, `no_answer` **1.00**, `dup`/`bad` **0.00**, 재순위 평균 **3.04초 → 0.96초** 단축)
+- `SHORTLIST_SIZE` 18. 현재 운영 모델은 의도 추출(Reverse-RAG 포함)에 `gemini-4-hydrogen`(`LOW`, 시간 초과 시 `gemini-3.5-flash-lite` 폴백), 일반 재순위·이유·웹 검색에 `gemini-3.5-flash-lite`(`MINIMAL`), 자유 부정어(`avoid`)·소수 후보 에스컬레이션 재순위에 `gemini-3.8-flash`(`LOW`)를 사용하며 전체 검색 예산 `SEARCH_WALL_SECONDS` 10.2초(`RERANK_WALL_SECONDS` 5초, 프론트 11초 상한)로 꼬리 지연을 차단함 (40개 질의 벤치마크 기준 Hit@5 **1.00**, Precision@5 **0.62**, `no_answer` **1.00**, `dup`/`bad` **0.00**, 재순위 평균 **3.04초 → 0.96초** 단축)
 
 설계 배경은 [superpowers/specs/2026-11-15-natural-search-accuracy-design.md](superpowers/specs/2026-11-15-natural-search-accuracy-design.md) 참고.

@@ -23,10 +23,16 @@ except ImportError:
     import limits
 
 EXTRACT_MODEL = "gemini-4-hydrogen"
+EXTRACT_FAST_MODEL = "gemini-3.5-flash-lite"
 EXTRACT_THINKING_LEVEL = "LOW"
+EXTRACT_FAST_THINKING_LEVEL = "MINIMAL"
+EXTRACT_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부하므로 SDK 상한은 10초, 실제 상한은 벽시계로 건다
+EXTRACT_RETRY_ATTEMPTS = 1
 EXPLAIN_MODEL = "gemini-3.5-flash-lite"
 EMBED_MODEL = "gemini-embedding-2"
 EMBED_DIM = 768
+EMBED_TIMEOUT_SECONDS = 10
+EMBED_RETRY_ATTEMPTS = 1
 TIMEOUT_SECONDS = 35
 EXTRACT_MAX_TOKENS = 4096
 EXPLAIN_MAX_TOKENS = 1024
@@ -36,14 +42,14 @@ RERANK_MODEL = "gemini-3.8-flash"
 RERANK_FAST_MODEL = "gemini-3.5-flash-lite"
 RERANK_THINKING_LEVEL = "LOW"
 RERANK_FAST_THINKING_LEVEL = "MINIMAL"
-RERANK_TIMEOUT_SECONDS = 20
+RERANK_TIMEOUT_SECONDS = 10
 RERANK_MAX_TOKENS = 4096
 WEB_MODEL = "gemini-3.5-flash-lite"
-WEB_TIMEOUT_SECONDS = 8  # 벽시계 상한 (natural_search 가 건다)
+WEB_TIMEOUT_SECONDS = 5  # 벽시계 상한 (natural_search 가 남은 예산 내에서 건다)
 WEB_SDK_TIMEOUT_SECONDS = 10  # API 는 10초 미만 deadline 을 거부한다
 WEB_MAX_TOKENS = 1024
 RETRY_ATTEMPTS = 3
-RERANK_RETRY_ATTEMPTS = 2
+RERANK_RETRY_ATTEMPTS = 1
 RETRY_INITIAL_DELAY = 1.0
 RETRY_MAX_DELAY = 4.0
 RETRY_STATUS_CODES = (408, 429, 500, 502, 503, 504)
@@ -51,6 +57,10 @@ RETRY_STATUS_CODES = (408, 429, 500, 502, 503, 504)
 
 class GeminiError(Exception):
     """Gemini 호출 실패 (SDK 예외, 응답 파싱 실패 등)."""
+
+
+class GeminiTimeoutError(GeminiError):
+    """자연어 검색 전체 시간 예산 초과."""
 
 
 class BudgetExceeded(GeminiError):
@@ -120,7 +130,7 @@ def document_text(title: str, body: str) -> str:
 
 class GeminiClient(Protocol):
     def extract_intent(
-        self, query: str, mechanic_names: Sequence[str], theme_names: Sequence[str]
+        self, query: str, mechanic_names: Sequence[str], theme_names: Sequence[str], fast: bool = False
     ) -> QueryIntent: ...
 
     def embed_query(self, search_text: str) -> np.ndarray: ...
@@ -516,7 +526,7 @@ class GoogleGeminiClient:
             cache[key] = text
         return text
 
-    def extract_intent(self, query, mechanic_names, theme_names) -> QueryIntent:
+    def extract_intent(self, query, mechanic_names, theme_names, fast: bool = False) -> QueryIntent:
         schema = {
             "type": "OBJECT",
             "properties": {
@@ -543,17 +553,31 @@ class GoogleGeminiClient:
             },
             "required": ["search_text"],
         }
+        model = EXTRACT_FAST_MODEL if fast else EXTRACT_MODEL
+        level = (
+            _configured_thinking_level("GEMINI_EXTRACT_FAST_THINKING", EXTRACT_FAST_THINKING_LEVEL)
+            if fast
+            else _configured_thinking_level("GEMINI_EXTRACT_THINKING", EXTRACT_THINKING_LEVEL)
+        )
         data = self._generate(
-            EXTRACT_MODEL,
+            model,
             f"Request: {query}",
             schema,
             EXTRACT_MAX_TOKENS,
-            thinking_level=_configured_thinking_level("GEMINI_EXTRACT_THINKING", EXTRACT_THINKING_LEVEL),
+            timeout_seconds=EXTRACT_TIMEOUT_SECONDS,
+            retry_attempts=1 if fast else EXTRACT_RETRY_ATTEMPTS,
+            thinking_level=level,
             system_instruction=self._extract_system_instruction(mechanic_names, theme_names),
         )
         return _intent_from_dict(data)
 
-    def _embed(self, texts: list[str]) -> np.ndarray:
+    def _embed(
+        self,
+        texts: list[str],
+        *,
+        timeout_seconds: int = TIMEOUT_SECONDS,
+        retry_attempts: int | None = None,
+    ) -> np.ndarray:
         t = self._types
         try:
             resp = self._client.models.embed_content(
@@ -561,7 +585,8 @@ class GoogleGeminiClient:
                 # 문서마다 별도 Content: 문자열 리스트를 그대로 넣으면 하나로 합쳐진 벡터가 나온다
                 contents=[t.Content(parts=[t.Part(text=text)]) for text in texts],
                 config=t.EmbedContentConfig(
-                    output_dimensionality=EMBED_DIM, http_options=self._http_options()
+                    output_dimensionality=EMBED_DIM,
+                    http_options=self._http_options(timeout_seconds, retry_attempts=retry_attempts),
                 ),
             )
             arr = np.array([e.values for e in resp.embeddings], dtype=np.float32)
@@ -572,12 +597,20 @@ class GoogleGeminiClient:
         return _normalize_rows(arr)
 
     def embed_query(self, search_text: str) -> np.ndarray:
-        return self._embed([query_text(search_text)])[0]
+        return self._embed(
+            [query_text(search_text)],
+            timeout_seconds=EMBED_TIMEOUT_SECONDS,
+            retry_attempts=EMBED_RETRY_ATTEMPTS,
+        )[0]
 
     def embed_queries(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, EMBED_DIM), dtype=np.float32)
-        return self._embed([query_text(t) for t in texts])
+        return self._embed(
+            [query_text(t) for t in texts],
+            timeout_seconds=EMBED_TIMEOUT_SECONDS,
+            retry_attempts=EMBED_RETRY_ATTEMPTS,
+        )
 
     def embed_documents(self, docs) -> np.ndarray:
         if not docs:

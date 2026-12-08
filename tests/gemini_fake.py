@@ -30,7 +30,10 @@ class FakeGeminiClient:
         self.query_vector = query_vector
         self.reasons = reasons
         self.error = error
+        self.extract_error: Exception | None = None
+        self.extract_fast_intent: QueryIntent | None = None
         self.calls: list[tuple] = []
+        self.extract_fast_flags: list[bool] = []
         self.rerank_fast_flags: list[bool] = []
 
     def _record(self, *call):
@@ -38,8 +41,13 @@ class FakeGeminiClient:
         if self.error is not None:
             raise self.error
 
-    def extract_intent(self, query, mechanic_names, theme_names):
+    def extract_intent(self, query, mechanic_names, theme_names, fast=False):
         self._record("extract_intent", query, mechanic_names, theme_names)
+        self.extract_fast_flags.append(bool(fast))
+        if not fast and self.extract_error is not None:
+            raise self.extract_error
+        if fast and self.extract_fast_intent is not None:
+            return self.extract_fast_intent
         return self.intent or QueryIntent(search_text=query)
 
     def embed_query(self, search_text):
